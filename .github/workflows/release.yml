@@ -1,8 +1,11 @@
 name: Release
 
-# バージョンのタグ（例: 1.0.2）を push すると、テストを通したうえで
-# main.js と manifest.json を添付した GitHub リリースを自動で作る。
+# 使い方：manifest.json の version を上げて main に push したあと、
+# GitHub の Actions タブ →「Release」→「Run workflow」を押す。
+# テストを通したうえで、そのバージョンのタグとリリースを作り、
+# main.js と manifest.json を添付する（Obsidian と BRAT はこのリリースを読む）。
 on:
+  workflow_dispatch:
   push:
     tags:
       - "*.*.*"
@@ -25,11 +28,24 @@ jobs:
       - name: Test
         run: npm test
 
-      - name: Check tag matches manifest version
+      - name: Read version
+        id: v
         run: |
           V=$(node -p "require('./manifest.json').version")
-          if [ "$V" != "${GITHUB_REF_NAME}" ]; then
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "$V" != "${GITHUB_REF_NAME}" ]; then
             echo "manifest.json version ($V) does not match tag (${GITHUB_REF_NAME})"; exit 1
+          fi
+          if [ "$(node -p "Object.keys(require('./versions.json')).includes('$V')")" != "true" ]; then
+            echo "versions.json has no entry for $V"; exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if this version is already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.v.outputs.version }}" >/dev/null 2>&1; then
+            echo "Release ${{ steps.v.outputs.version }} already exists. Bump the version in manifest.json first."; exit 1
           fi
 
       - name: Attest build provenance
@@ -43,6 +59,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" main.js manifest.json \
-            --title "${GITHUB_REF_NAME}" \
+          gh release create "${{ steps.v.outputs.version }}" main.js manifest.json \
+            --target "${GITHUB_SHA}" \
+            --title "${{ steps.v.outputs.version }}" \
             --notes-file RELEASE_NOTES.md
