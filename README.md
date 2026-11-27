@@ -5,6 +5,8 @@ Write a note, pause for a few seconds, and "無題のファイル" becomes somet
 
 Obsidianで新しく作った「無題のファイル」を、AIが内容から考えた**日本語のタイトルに自動でリネーム**するプラグインです。いちいちファイル名を考えなくて済みます。
 
+> **Set it up on every device.** The API key is stored only on the device where you enter it (Obsidian Keychain, never synced). Even if your vault and plugins sync, each device (Mac, Windows, iPhone, iPad, Android) needs the key entered once. Until then, notes are not titled on that device, and the plugin tells you so.
+
 [日本語の説明はこちら](#日本語)
 
 ---
@@ -41,7 +43,7 @@ Obsidianで新しく作った「無題のファイル」を、AIが内容から�
 2. Command palette → "BRAT: Add a beta plugin for testing" → enter `skmo0507/ja-auto-title`.
 3. Enable "Japanese Auto Title" in Community plugins.
 
-**Manual:** Download `main.js` and `manifest.json` from the [latest release](https://github.com/skmo0507/ja-auto-title/releases/latest) into `<vault>/.obsidian/plugins/ja-auto-title/`, then enable the plugin.
+**Manual:** Download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/skmo0507/ja-auto-title/releases/latest) into `<vault>/.obsidian/plugins/ja-auto-title/`, then enable the plugin.
 
 ## Setup
 
@@ -49,11 +51,13 @@ Obsidianで新しく作った「無題のファイル」を、AIが内容から�
 2. Settings → Japanese Auto Title → choose the AI → set the API key.
 3. Press "テストする" (connection test). You should see "成功：…".
 
-The Keychain is per device, so set the key once on each device you use.
+The Keychain is per device, so set the key once on each device you use. The top of the settings tab shows whether this device is ready.
 
 ---
 
 ## 日本語
+
+> **端末ごとに設定が必要です。** APIキーは、入力した端末の中だけに保存されます（Obsidianのキーチェーン。同期されません）。保管庫やプラグインを同期していても、Mac・Windows・iPhone・iPad・Androidなど、使う端末ごとに一度ずつAPIキーを設定してください。設定していない端末ではタイトルは付かず、そのことをお知らせで表示します。設定画面のいちばん上で「この端末：設定済み／未設定」を確認できます。
 
 ### できること
 
@@ -71,7 +75,7 @@ The Keychain is per device, so set the key once on each device you use.
 
 - **コミュニティプラグインから（公開承認後）**：設定 → コミュニティプラグイン → 閲覧 →「Japanese Auto Title」で検索 → インストール → 有効化
 - **BRATから（iPhoneでもOK）**：コミュニティプラグインで「BRAT」を入れて有効化 → コマンドパレットで「BRAT: Add a beta plugin for testing」→ `skmo0507/ja-auto-title` を入力 → 「Japanese Auto Title」を有効化
-- **手動**：[最新リリース](https://github.com/skmo0507/ja-auto-title/releases/latest)の `main.js` と `manifest.json` を `<保管庫>/.obsidian/plugins/ja-auto-title/` に入れて有効化
+- **手動**：[最新リリース](https://github.com/skmo0507/ja-auto-title/releases/latest)の `main.js`・`manifest.json`・`styles.css` を `<保管庫>/.obsidian/plugins/ja-auto-title/` に入れて有効化
 
 ### 初期設定
 
@@ -81,7 +85,7 @@ The Keychain is per device, so set the key once on each device you use.
 2. 設定 → Japanese Auto Title →「使うAI」を選び、「APIキー」にキーを登録
 3. 「接続テスト」→「テストする」で「成功：…」と出ればOK
 
-キーチェーンは端末ごとなので、iPhoneなど他の端末でも一度キーを設定してください。
+**キーチェーンは端末ごとなので、iPhoneなど他の端末でも、その端末で一度キーを設定してください。** 設定画面のいちばん上に「この端末：設定済み／未設定」が表示されます。
 
 ### 設定項目
 
@@ -102,7 +106,7 @@ The Keychain is per device, so set the key once on each device you use.
 
 ### うまくいかないとき
 
-- 何も起きない → ファイル名が「無題のファイル」か、本文が20文字以上あるかを確認
+- 何も起きない → まず設定画面のいちばん上が「この端末：設定済み」になっているかを確認（APIキーは端末ごとに必要）。次に、ファイル名が「無題のファイル」か、本文が20文字以上あるかを確認
 - 「モデル名が見つかりません」→ 設定の「モデル」で「一覧から選ぶ」を押して選び直す
 - 「利用上限に達しました」→ 無料枠の回数制限です。少し待つと戻ります
 - エラーが出ると自動実行は1分間止まります（コマンドからはいつでも実行できます）

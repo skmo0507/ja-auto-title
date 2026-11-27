@@ -39,7 +39,13 @@ const MAX_TITLE_BYTES = 180; // ファイル名上限 255 バイトに対し、�
 const MAX_LENGTH_LIMIT = 60;
 const ERROR_PAUSE_MS = 60 * 1000;
 const BATCH_INTERVAL_MS = 4000;
-const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+const LOCAL_MUTE_KEY = 'ja-auto-title-mute-missing-key';
+const DEVICE_NOTE =
+  'APIキーは、この端末の中だけに保存されます（同期されません）。Mac・Windows・iPhone・iPadなど、使う端末ごとに一度ずつ設定してください。';
+const MISSING_KEY_NOTICE =
+  'Japanese Auto Title：この端末ではAPIキーがまだ設定されていないため、タイトルは自動で付きません。\n' +
+  'APIキーは端末ごとに必要です。「設定 → Japanese Auto Title」で、この端末にも設定してください。';
+const WINDOWS_RESERVED =/^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
 const SAMPLE_NOTE =
   '来週の火曜に厳木駅のコワーキングで、地元の工務店さん向けにLINE公式アカウントの運用相談会をやる。' +
   '参加者は5社くらい。配信頻度と友だち集めの方法、クーポンの使い方を説明する予定。資料はスライド10枚程度。';
@@ -348,6 +354,43 @@ class JaAutoTitlePlugin extends Plugin {
         this.optedOut.delete(file);
       })
     );
+
+    // この端末にAPIキーが無ければ、起動時に一度だけ知らせる（キーは端末ごとに必要なため）
+    this.app.workspace.onLayoutReady(() => {
+      if (this.settings.autoTitle && !this.hasKeyOnThisDevice() && !this.isReminderMuted()) {
+        this.warnMissingKey();
+      }
+    });
+  }
+
+  /* --- この端末の設定状態 --- */
+
+  currentProvider() {
+    return this.settings.provider === 'claude' ? 'claude' : 'gemini';
+  }
+
+  hasKeyOnThisDevice() {
+    return !!this.getApiKey(this.currentProvider());
+  }
+
+  /** 端末ごとに保存する値（同期されない）。古い Obsidian では使えないので確認してから使う */
+  hasLocalStorage() {
+    return typeof this.app.loadLocalStorage === 'function' && typeof this.app.saveLocalStorage === 'function';
+  }
+
+  isReminderMuted() {
+    return this.hasLocalStorage() && this.app.loadLocalStorage(LOCAL_MUTE_KEY) === '1';
+  }
+
+  setReminderMuted(muted) {
+    if (this.hasLocalStorage()) this.app.saveLocalStorage(LOCAL_MUTE_KEY, muted ? '1' : null);
+  }
+
+  /** 「この端末ではAPIキーが未設定」を知らせる（1回の起動につき1回まで） */
+  warnMissingKey() {
+    if (this.missingKeyWarned) return;
+    this.missingKeyWarned = true;
+    new Notice(MISSING_KEY_NOTICE, 15000);
   }
 
   onunload() {
@@ -450,7 +493,9 @@ class JaAutoTitlePlugin extends Plugin {
     const s = this.settings;
     const provider = s.provider === 'claude' ? 'claude' : 'gemini';
     const apiKey = this.getApiKey(provider);
-    if (!apiKey) throw new TitleError('APIキーが設定されていません（設定 → Japanese Auto Title）', true);
+    if (!apiKey) {
+      throw new TitleError('この端末ではAPIキーが未設定です。APIキーは端末ごとに必要です（設定 → Japanese Auto Title）', true);
+    }
     const maxLength = Math.min(MAX_LENGTH_LIMIT, Math.max(5, Number(s.maxLength) || DEFAULT_SETTINGS.maxLength));
     const system = buildSystemPrompt(maxLength, s.extraInstruction);
     const user = '次のメモにタイトルを付けてください。\n\n<memo>\n' + body + '\n</memo>';
@@ -497,6 +542,11 @@ class JaAutoTitlePlugin extends Plugin {
     if (!manual) {
       if (Date.now() < this.pausedUntil) return 'skipped';
       if (!this.isEligible(file)) return 'skipped';
+    }
+    // 自動実行でキーが無い端末では、通信もエラー停止もせず、一度だけ知らせて終わる
+    if (!manual && !this.hasKeyOnThisDevice()) {
+      if (!this.isReminderMuted()) this.warnMissingKey();
+      return 'skipped';
     }
     try {
       const content = await this.app.vault.cachedRead(file);
@@ -671,6 +721,10 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
     const s = plugin.settings;
     containerEl.empty();
 
+    // いちばん上に「この端末」の設定状態を出す（APIキーは端末ごとに必要なため）
+    this.statusEl = containerEl.createDiv({ cls: 'ja-auto-title-device-status' });
+    this.renderDeviceStatus();
+
     new Setting(containerEl).setName('AIの設定').setHeading();
 
     new Setting(containerEl)
@@ -695,14 +749,12 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
     if (plugin.hasSecretStorage()) {
       new Setting(containerEl)
         .setName('APIキー')
-        .setDesc(
-          keyHelp +
-            'Obsidianのキーチェーンに保存され、設定ファイルには残りません。キーチェーンは端末ごとなので、iPhoneでも使う場合はiPhone側でも一度設定してください。'
-        )
+        .setDesc(keyHelp + 'Obsidianのキーチェーンに保存され、設定ファイルには残りません。' + DEVICE_NOTE)
         .addComponent((el) =>
           new SecretComponent(this.app, el).setValue(s[keyNameField] || '').onChange(async (v) => {
             s[keyNameField] = v || '';
             await plugin.saveSettings();
+            this.renderDeviceStatus();
           })
         );
     } else {
@@ -719,6 +771,7 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
             .onChange(async (v) => {
               s[keyPlainField] = v.trim();
               await plugin.saveSettings();
+              this.renderDeviceStatus();
             });
         });
     }
@@ -821,6 +874,41 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
           await plugin.saveSettings();
         })
       );
+  }
+
+  /** 設定画面いちばん上の「この端末の状態」欄 */
+  renderDeviceStatus() {
+    const el = this.statusEl;
+    if (!el) return;
+    const plugin = this.plugin;
+    const ok = plugin.hasKeyOnThisDevice();
+    const providerLabel = plugin.currentProvider() === 'claude' ? 'Claude' : 'Gemini';
+    el.empty();
+    el.toggleClass('is-ready', ok);
+    el.toggleClass('is-missing', !ok);
+    el.createDiv({
+      cls: 'ja-auto-title-device-status-title',
+      text: ok
+        ? `この端末：設定済み（${providerLabel}のAPIキーあり）`
+        : `この端末：未設定（${providerLabel}のAPIキーがありません）`,
+    });
+    el.createDiv({
+      text: ok
+        ? 'この端末では、無題のノートに自動でタイトルが付きます。'
+        : 'このままでは、この端末ではタイトルが付きません。下の「APIキー」で設定してください。',
+    });
+    el.createDiv({ cls: 'ja-auto-title-device-status-note', text: DEVICE_NOTE });
+
+    if (!ok && plugin.hasLocalStorage()) {
+      new Setting(el)
+        .setName('この端末では使わない')
+        .setDesc('オンにすると、この端末では「APIキー未設定」のお知らせを出しません（ほかの端末には影響しません）。')
+        .addToggle((t) =>
+          t.setValue(plugin.isReminderMuted()).onChange((v) => {
+            plugin.setReminderMuted(v);
+          })
+        );
+    }
   }
 
   addNumber(containerEl, name, desc, field, min, max) {

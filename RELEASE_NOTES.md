@@ -1,8 +1,8 @@
-First public release.
+- Make it explicit that the API key must be set on each device:
+  - The settings tab now shows "この端末：設定済み／未設定" at the top
+  - A one-time notice on startup (and when you write an untitled note) if this device has no API key
+  - On a device without a key, auto mode no longer shows repeated errors or pauses
+  - Option to mute the reminder on a device you don't want to use (stored only on that device)
+- README: per-device setup is stated at the top
 
-- Auto-title untitled notes (無題のファイル / Untitled) in Japanese with Google Gemini or Anthropic Claude
-- Only reacts to edits on this device (no double renames across synced devices)
-- Commands: title current note, batch-title untitled notes, undo last rename
-- API keys stored in Obsidian Keychain (SecretStorage)
-
-無題のノートに、AIが日本語のタイトルを自動で付けてファイル名を変更します。
+APIキーは端末ごとに設定が必要なことを、設定画面のいちばん上とお知らせで明示するようにしました。

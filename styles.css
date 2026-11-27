@@ -1,0 +1,34 @@
+/* Japanese Auto Title: 設定画面いちばん上の「この端末の状態」欄 */
+.ja-auto-title-device-status {
+  border: 1px solid var(--background-modifier-border);
+  border-left-width: 4px;
+  border-radius: var(--radius-m);
+  padding: var(--size-4-3) var(--size-4-4);
+  margin-bottom: var(--size-4-4);
+  background-color: var(--background-secondary);
+  line-height: var(--line-height-normal);
+}
+
+.ja-auto-title-device-status.is-ready {
+  border-left-color: var(--color-green);
+}
+
+.ja-auto-title-device-status.is-missing {
+  border-left-color: var(--color-orange);
+}
+
+.ja-auto-title-device-status-title {
+  font-weight: var(--font-semibold);
+  margin-bottom: var(--size-4-1);
+}
+
+.ja-auto-title-device-status-note {
+  margin-top: var(--size-4-2);
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.ja-auto-title-device-status .setting-item {
+  border-top: none;
+  padding-bottom: 0;
+}

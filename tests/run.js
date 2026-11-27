@@ -149,7 +149,10 @@ const geminiOK = (text) => () => ({
         files.set(newPath, rec);
       },
     },
-    workspace: { getActiveFile: () => null, on: () => ({}) },
+    workspace: { getActiveFile: () => null, on: () => ({}), onLayoutReady: (cb) => cb() },
+    _ls: {},
+    loadLocalStorage(k) { return this._ls[k] ?? null; },
+    saveLocalStorage(k, v) { if (v == null) delete this._ls[k]; else this._ls[k] = v; },
   };
 
   // 平文キーの移行
@@ -294,7 +297,29 @@ const geminiOK = (text) => () => ({
   // キー未設定（手動実行で通知）
   p.settings.claudeKeyName = '';
   await p.processFile(memo4, { manual: true });
-  assert(notices.some((n) => n.includes('APIキーが設定されていません')));
+  assert(notices.some((n) => n.includes('この端末ではAPIキーが未設定')));
+
+  // 自動実行でキーが無い端末：通信せず、止めず、お知らせは1回だけ
+  const before = notices.length;
+  p.missingKeyWarned = false;
+  requestLog = [];
+  const memo5 = add('無題のファイル 21.md', 'キーが無い端末で自動実行したときのテスト用メモ。十分に長い本文。');
+  assert.strictEqual(await p.processFile(memo5, { manual: false }), 'skipped');
+  assert.strictEqual(await p.processFile(memo5, { manual: false }), 'skipped');
+  assert.strictEqual(requestLog.length, 0);
+  assert.strictEqual(p.pausedUntil, 0);
+  const added = notices.slice(before);
+  assert.strictEqual(added.filter((n) => n.includes('端末ごとに必要')).length, 1, added.join('|'));
+
+  // 「この端末では使わない」ならお知らせも出さない（端末ごとの保存）
+  p.missingKeyWarned = false;
+  p.setReminderMuted(true);
+  assert.strictEqual(app._ls['ja-auto-title-mute-missing-key'], '1');
+  const before2 = notices.length;
+  await p.processFile(memo5, { manual: false });
+  assert.strictEqual(notices.length, before2);
+  p.setReminderMuted(false);
+  assert.strictEqual(app._ls['ja-auto-title-mute-missing-key'], undefined);
 
   // まとめて実行：致命的エラーで中止する
   p.settings.provider = 'gemini';
