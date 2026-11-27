@@ -1,0 +1,860 @@
+'use strict';
+
+/*
+ * Japanese Auto Title (ja-auto-title)
+ * 無題のノートに、AI が内容から日本語タイトルを付けてファイル名を変更する Obsidian プラグイン。
+ * ビルド不要のプレーン JavaScript。デスクトップ・モバイル両対応（通信は requestUrl）。
+ */
+
+const obsidian = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, TFile, Modal, SuggestModal, requestUrl, normalizePath } = obsidian;
+const SecretComponent = obsidian.SecretComponent; // Obsidian 1.11.1+ のみ存在
+
+const PROVIDERS = {
+  gemini: { label: 'Gemini（Google・無料枠あり）', defaultModel: 'gemini-flash-lite-latest', secretId: 'ja-auto-title-gemini' },
+  claude: { label: 'Claude（Anthropic・有料）', defaultModel: 'claude-haiku-5-5', secretId: 'ja-auto-title-claude' },
+};
+
+const DEFAULT_SETTINGS = {
+  provider: 'gemini',
+  geminiModel: PROVIDERS.gemini.defaultModel,
+  claudeModel: PROVIDERS.claude.defaultModel,
+  // SecretStorage（キーチェーン）に保存したキーの「名前」
+  geminiKeyName: '',
+  claudeKeyName: '',
+  // SecretStorage が無い古い Obsidian 用の予備（data.json に平文保存）
+  geminiKeyPlain: '',
+  claudeKeyPlain: '',
+  autoTitle: true,
+  idleSeconds: 8,
+  minChars: 20,
+  maxLength: 30,
+  placeholders: '無題のファイル\nUntitled',
+  excludedFolders: '',
+  extraInstruction: '',
+};
+
+const MAX_INPUT_CHARS = 8000;
+const MAX_TITLE_BYTES = 180; // ファイル名上限 255 バイトに対し、連番や .md の余裕を残す
+const MAX_LENGTH_LIMIT = 60;
+const ERROR_PAUSE_MS = 60 * 1000;
+const BATCH_INTERVAL_MS = 4000;
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+const SAMPLE_NOTE =
+  '来週の火曜に厳木駅のコワーキングで、地元の工務店さん向けにLINE公式アカウントの運用相談会をやる。' +
+  '参加者は5社くらい。配信頻度と友だち集めの方法、クーポンの使い方を説明する予定。資料はスライド10枚程度。';
+
+/* ---------- エラー ---------- */
+
+class TitleError extends Error {
+  /** fatal: キー不正・上限など、続けても無駄なエラー */
+  constructor(message, fatal) {
+    super(message);
+    this.fatal = !!fatal;
+  }
+}
+
+/* ---------- 純粋関数（テストしやすいよう外に出す） ---------- */
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parseLines(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+/** 「無題のファイル」「無題のファイル 1」「Untitled-2」などに一致するか */
+function isPlaceholderName(basename, placeholders) {
+  return placeholders.some((p) => new RegExp('^' + escapeRegExp(p) + '(?:[ _-]?\\d+)?$', 'i').test(basename));
+}
+
+function stripFrontmatter(text) {
+  return String(text || '').replace(/^﻿?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/, '');
+}
+
+/** 本文を AI に渡す形に整える（コメント・画像埋め込みを除き、長文は先頭と末尾を残す） */
+function prepareBody(text) {
+  let body = stripFrontmatter(text)
+    .replace(/%%[\s\S]*?%%/g, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/!\[\[[^\]]*\]\]/g, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .trim();
+  if (body.length > MAX_INPUT_CHARS) {
+    const head = body.slice(0, MAX_INPUT_CHARS - 2000);
+    const tail = body.slice(-2000);
+    body = head + '\n…（中略）…\n' + tail;
+  }
+  return body;
+}
+
+function countMeaningfulChars(text) {
+  return Array.from(String(text || '').replace(/[\s\p{P}\p{S}]/gu, '')).length;
+}
+
+function utf8Bytes(s) {
+  return unescape(encodeURIComponent(s)).length;
+}
+
+const BRACKET_PAIRS = [
+  ['「', '」'], ['『', '』'], ['"', '"'], ["'", "'"], ['`', '`'], ['“', '”'], ['‘', '’'],
+  ['【', '】'], ['[', ']'], ['(', ')'], ['（', '）'], ['**', '**'], ['*', '*'], ['_', '_'],
+];
+
+/** タイトル全体を囲む対の括弧だけを外す（「A」のB のような途中の括弧は残す） */
+function stripWrappingPairs(t) {
+  let changed = true;
+  while (changed && t.length > 1) {
+    changed = false;
+    for (const [open, close] of BRACKET_PAIRS) {
+      if (t.startsWith(open) && t.endsWith(close) && t.length > open.length + close.length) {
+        const inner = t.slice(open.length, t.length - close.length);
+        // 中に同じ閉じ括弧があるなら全体を囲んでいるとは限らない（「A」と「B」など）
+        if (open !== close && inner.includes(close)) continue;
+        t = inner.trim();
+        changed = true;
+        break;
+      }
+    }
+  }
+  return t;
+}
+
+/** AI の返答をファイル名として安全な形にする */
+function sanitizeTitle(raw, maxLength) {
+  let t = String(raw || '').trim();
+  // 最初の空でない行だけ使う
+  t = (t.split(/\r?\n/).find((l) => l.trim().length > 0) || '').trim();
+  // 「タイトル：」などの前置きを外す
+  t = t.replace(/^(?:タイトル|題名|title)\s*[:：]\s*/i, '');
+  // 見出し記号・箇条書き記号を外す
+  t = t.replace(/^(?:#+|[-*・]|\d+[.)．])\s+/, '').replace(/^#+/, '');
+  t = stripWrappingPairs(t.trim());
+  // [[リンク]] 形式
+  t = t.replace(/^\[\[(.*)\]\]$/, '$1');
+  t = t.replace(/\.md$/i, '');
+  // ファイル名・リンクに使えない文字を置き換える
+  t = t.replace(/[\\/:*?"<>|#^[\]\u0000-\u001f]/g, ' ');
+  t = t.replace(/\s+/g, ' ').trim();
+  // 先頭のドット（隠しファイル化）と末尾のドット・空白を外す
+  t = t.replace(/^\.+/, '').replace(/[.\s]+$/, '').trim();
+  // 文字数と、ファイル名のバイト数の両方で切り詰める
+  let chars = Array.from(t).slice(0, Math.min(maxLength, MAX_LENGTH_LIMIT));
+  while (chars.length > 0 && utf8Bytes(chars.join('')) > MAX_TITLE_BYTES) chars.pop();
+  t = chars.join('').replace(/[.\s]+$/, '').trim();
+  // Windows の予約名（CON, NUL など）を避ける
+  if (WINDOWS_RESERVED.test(t)) t = t + '_';
+  return t;
+}
+
+function buildSystemPrompt(maxLength, extra) {
+  let p =
+    'あなたはメモ整理の担当者です。渡されたメモを読み、そのメモのファイル名にする日本語のタイトルを1つだけ考えてください。\n' +
+    '条件:\n' +
+    '- 内容が一目でわかる、具体的で短い名詞句にする（例:「工務店向けLINE運用相談会の準備」）\n' +
+    `- ${maxLength}文字以内\n` +
+    '- メモが英語など他の言語でも、タイトルは日本語にする（固有名詞・製品名はそのままでよい）\n' +
+    '- 出力はタイトルの文字列だけ。説明、前置き、かぎ括弧、引用符、記号、拡張子、日付は付けない';
+  if (extra && extra.trim()) p += '\n追加の指示:\n' + extra.trim();
+  return p;
+}
+
+function isExcludedPath(path, excludedFolders) {
+  const parts = path.split('/');
+  // 隠しフォルダ（.trash など）は常に対象外
+  if (parts.slice(0, -1).some((seg) => seg.startsWith('.'))) return true;
+  return excludedFolders.some((f) => {
+    const folder = f.replace(/^\/+|\/+$/g, '');
+    return folder && (path === folder || path.startsWith(folder + '/'));
+  });
+}
+
+function joinPath(folder, name) {
+  if (!folder || folder === '/') return normalizePath(name);
+  return normalizePath(folder + '/' + name);
+}
+
+/* ---------- AI 呼び出し ---------- */
+
+function readJson(res) {
+  try {
+    return res.json;
+  } catch (e) {
+    try {
+      return JSON.parse(res.text);
+    } catch (e2) {
+      return null;
+    }
+  }
+}
+
+function errorMessageOf(res) {
+  const data = readJson(res);
+  return (data && data.error && (data.error.message || data.error.type)) || '';
+}
+
+function httpError(provider, res) {
+  const msg = errorMessageOf(res);
+  if (res.status === 401 || res.status === 403) return new TitleError(`${provider}: APIキーが無効か、権限がありません。${msg}`, true);
+  if (res.status === 404) return new TitleError(`${provider}: モデル名が見つかりません。設定のモデル名を確認してください。${msg}`, true);
+  if (res.status === 429) return new TitleError(`${provider}: 利用上限（無料枠など）に達しました。しばらく待ってください。${msg}`, true);
+  return new TitleError(`${provider}: エラー ${res.status} ${msg}`.trim(), res.status === 400);
+}
+
+async function callGemini(apiKey, model, system, user) {
+  const m = String(model).replace(/^models\//, '').trim();
+  const res = await requestUrl({
+    url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`,
+    method: 'POST',
+    contentType: 'application/json',
+    headers: { 'x-goog-api-key': apiKey },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents: [{ role: 'user', parts: [{ text: user }] }],
+      generationConfig: { maxOutputTokens: 2048 },
+    }),
+    throw: false,
+  });
+  if (res.status !== 200) throw httpError('Gemini', res);
+  const data = readJson(res) || {};
+  const cand = data.candidates && data.candidates[0];
+  const parts = (cand && cand.content && cand.content.parts) || [];
+  const text = parts
+    .filter((p) => typeof p.text === 'string' && !p.thought)
+    .map((p) => p.text)
+    .join('');
+  const reason = cand && cand.finishReason;
+  if (!text.trim() || reason === 'MAX_TOKENS') {
+    const why = reason || (data.promptFeedback && data.promptFeedback.blockReason) || '不明';
+    throw new TitleError(`Gemini: タイトルを最後まで受け取れませんでした（理由: ${why}）`);
+  }
+  return text;
+}
+
+async function listGeminiModels(apiKey) {
+  const res = await requestUrl({
+    url: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000',
+    method: 'GET',
+    headers: { 'x-goog-api-key': apiKey },
+    throw: false,
+  });
+  if (res.status !== 200) throw httpError('Gemini', res);
+  const data = readJson(res) || {};
+  return (data.models || [])
+    .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+    .map((m) => ({ id: String(m.name).replace(/^models\//, ''), label: m.displayName || m.name }))
+    .filter((m) => /gemini|gemma/i.test(m.id) && !/tts|image|embedding|live|audio/i.test(m.id));
+}
+
+async function callClaude(apiKey, model, system, user) {
+  const send = (disableThinking) => {
+    const body = {
+      model: String(model).trim(),
+      max_tokens: 1024,
+      system,
+      messages: [{ role: 'user', content: user }],
+    };
+    // タイトル付けに思考は不要。思考を止められないモデルでは 400 になるので、その時は外して再送する
+    if (disableThinking) body.thinking = { type: 'disabled' };
+    return requestUrl({
+      url: 'https://api.anthropic.com/v1/messages',
+      method: 'POST',
+      contentType: 'application/json',
+      headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify(body),
+      throw: false,
+    });
+  };
+  let res = await send(true);
+  if (res.status === 400 && /thinking/i.test(errorMessageOf(res))) res = await send(false);
+  if (res.status !== 200) throw httpError('Claude', res);
+  const data = readJson(res) || {};
+  const text = (data.content || [])
+    .filter((c) => c.type === 'text')
+    .map((c) => c.text)
+    .join('');
+  if (!text.trim() || data.stop_reason === 'max_tokens') {
+    throw new TitleError(`Claude: タイトルを最後まで受け取れませんでした（理由: ${data.stop_reason || '不明'}）`);
+  }
+  return text;
+}
+
+/* ---------- プラグイン本体 ---------- */
+
+class JaAutoTitlePlugin extends Plugin {
+  async onload() {
+    await this.loadSettings();
+    this.unloaded = false;
+    this.timers = new Map(); // TFile -> timeout id
+    this.queued = new Set(); // 処理待ち・処理中の TFile
+    this.optedOut = new Set(); // 「元に戻す」した TFile（このセッション中は自動で付けない）
+    this.chain = Promise.resolve(); // 1件ずつ順番に処理するための列
+    this.pausedUntil = 0;
+    this.batchRunning = false;
+    this.lastRename = null; // { file, oldPath, newPath }
+
+    await this.migratePlainKeys();
+    this.addSettingTab(new JaAutoTitleSettingTab(this.app, this));
+
+    this.addCommand({
+      id: 'title-current-note',
+      name: 'このノートにタイトルを付ける',
+      checkCallback: (checking) => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || file.extension !== 'md') return false;
+        if (!checking) this.processFile(file, { manual: true });
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: 'title-all-untitled',
+      name: '無題のノートをまとめて名前付けする',
+      callback: () => this.confirmBatch(),
+    });
+
+    this.addCommand({
+      id: 'undo-last-title',
+      name: '直前のタイトル付けを元に戻す',
+      callback: () => this.undoLast(),
+    });
+
+    this.registerEvent(
+      this.app.workspace.on('file-menu', (menu, file) => {
+        if (!(file instanceof TFile) || file.extension !== 'md') return;
+        menu.addItem((item) =>
+          item
+            .setTitle('AIでタイトルを付ける')
+            .setIcon('sparkles')
+            .onClick(() => this.processFile(file, { manual: true }))
+        );
+      })
+    );
+
+    // この端末のエディタで入力したときだけ自動実行する。
+    // （同期で届いた変更には反応しない＝Mac と iPhone で二重に付けない）
+    this.registerEvent(
+      this.app.workspace.on('editor-change', (editor, info) => {
+        this.schedule(info && info.file);
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on('delete', (file) => {
+        this.clearTimer(file);
+        this.optedOut.delete(file);
+      })
+    );
+  }
+
+  onunload() {
+    this.unloaded = true;
+    for (const t of this.timers.values()) window.clearTimeout(t);
+    this.timers.clear();
+  }
+
+  async loadSettings() {
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
+  }
+
+  /* --- APIキー --- */
+
+  hasSecretStorage() {
+    return !!(
+      SecretComponent &&
+      this.app.secretStorage &&
+      typeof this.app.secretStorage.getSecret === 'function' &&
+      typeof this.app.secretStorage.setSecret === 'function'
+    );
+  }
+
+  /** 古い Obsidian で平文保存したキーを、キーチェーンへ移して設定ファイルから消す */
+  async migratePlainKeys() {
+    if (!this.hasSecretStorage()) return;
+    let changed = false;
+    for (const provider of ['gemini', 'claude']) {
+      const plainField = provider + 'KeyPlain';
+      const nameField = provider + 'KeyName';
+      const plain = String(this.settings[plainField] || '').trim();
+      if (!plain) continue;
+      try {
+        if (!this.settings[nameField]) {
+          const id = PROVIDERS[provider].secretId;
+          this.app.secretStorage.setSecret(id, plain);
+          this.settings[nameField] = id;
+        }
+        this.settings[plainField] = '';
+        changed = true;
+      } catch (e) {
+        console.error('[ja-auto-title] キーの移行に失敗', e && e.message);
+      }
+    }
+    if (changed) await this.saveSettings();
+  }
+
+  getApiKey(provider) {
+    const s = this.settings;
+    if (this.hasSecretStorage()) {
+      const name = provider === 'claude' ? s.claudeKeyName : s.geminiKeyName;
+      const v = name ? this.app.secretStorage.getSecret(name) : null;
+      return v ? String(v).trim() : '';
+    }
+    const plain = provider === 'claude' ? s.claudeKeyPlain : s.geminiKeyPlain;
+    return String(plain || '').trim();
+  }
+
+  /* --- 判定 --- */
+
+  fileExists(file) {
+    return !!file && this.app.vault.getAbstractFileByPath(file.path) === file;
+  }
+
+  isEligible(file) {
+    if (!(file instanceof TFile) || file.extension !== 'md') return false;
+    if (this.optedOut.has(file)) return false;
+    if (!isPlaceholderName(file.basename, parseLines(this.settings.placeholders))) return false;
+    if (isExcludedPath(file.path, parseLines(this.settings.excludedFolders))) return false;
+    const cache = this.app.metadataCache.getFileCache(file);
+    const fm = cache && cache.frontmatter;
+    if (fm && (fm['auto-title'] === false || fm['auto-title'] === 'false')) return false;
+    return true;
+  }
+
+  clearTimer(file) {
+    const t = this.timers.get(file);
+    if (t) window.clearTimeout(t);
+    this.timers.delete(file);
+  }
+
+  schedule(file) {
+    if (this.unloaded || !this.settings.autoTitle || !this.isEligible(file)) return;
+    this.clearTimer(file);
+    const delay = Math.max(2, Number(this.settings.idleSeconds) || DEFAULT_SETTINGS.idleSeconds) * 1000;
+    const id = window.setTimeout(() => {
+      this.timers.delete(file);
+      this.processFile(file, { manual: false });
+    }, delay);
+    this.timers.set(file, id);
+  }
+
+  /* --- 実行 --- */
+
+  async generateTitle(body) {
+    const s = this.settings;
+    const provider = s.provider === 'claude' ? 'claude' : 'gemini';
+    const apiKey = this.getApiKey(provider);
+    if (!apiKey) throw new TitleError('APIキーが設定されていません（設定 → Japanese Auto Title）', true);
+    const maxLength = Math.min(MAX_LENGTH_LIMIT, Math.max(5, Number(s.maxLength) || DEFAULT_SETTINGS.maxLength));
+    const system = buildSystemPrompt(maxLength, s.extraInstruction);
+    const user = '次のメモにタイトルを付けてください。\n\n<memo>\n' + body + '\n</memo>';
+    const raw =
+      provider === 'claude'
+        ? await callClaude(apiKey, s.claudeModel || PROVIDERS.claude.defaultModel, system, user)
+        : await callGemini(apiKey, s.geminiModel || PROVIDERS.gemini.defaultModel, system, user);
+    const title = sanitizeTitle(raw, maxLength);
+    if (!title || isPlaceholderName(title, parseLines(s.placeholders))) {
+      throw new TitleError('使えるタイトルが得られませんでした');
+    }
+    return title;
+  }
+
+  /** 同じフォルダで空いているファイル名を探す（大文字小文字の違いも同じ名前とみなす） */
+  findFreePath(file, title) {
+    const folder = file.parent ? file.parent.path : '';
+    const siblings = (file.parent && file.parent.children) || [];
+    const taken = new Set(siblings.filter((f) => f !== file).map((f) => f.name.toLowerCase()));
+    for (let i = 1; i < 100; i++) {
+      const name = i === 1 ? `${title}.md` : `${title} ${i}.md`;
+      const path = joinPath(folder, name);
+      const existing = this.app.vault.getAbstractFileByPath(path);
+      if ((!existing || existing === file) && !taken.has(name.toLowerCase())) return path;
+    }
+    return null;
+  }
+
+  /**
+   * 1件処理する。結果: 'renamed' | 'skipped' | 'short' | 'error'
+   * すべて1本の列に並べ、同時に複数の通信をしない。
+   */
+  processFile(file, opts) {
+    if (this.queued.has(file)) return Promise.resolve('skipped');
+    this.queued.add(file);
+    const run = () => this.processNow(file, opts).finally(() => this.queued.delete(file));
+    const p = this.chain.then(run, run);
+    this.chain = p.catch(() => {});
+    return p;
+  }
+
+  async processNow(file, { manual, quietErrors }) {
+    if (this.unloaded || !this.fileExists(file)) return 'skipped';
+    if (!manual) {
+      if (Date.now() < this.pausedUntil) return 'skipped';
+      if (!this.isEligible(file)) return 'skipped';
+    }
+    try {
+      const content = await this.app.vault.cachedRead(file);
+      const body = prepareBody(content);
+      const minChars = Math.max(1, Number(this.settings.minChars) || DEFAULT_SETTINGS.minChars);
+      if (countMeaningfulChars(body) < minChars) {
+        if (manual && !quietErrors) new Notice(`本文が短すぎます（${minChars}文字以上で付けられます）`);
+        return 'short';
+      }
+
+      const title = await this.generateTitle(body);
+
+      // 待っている間に削除・手動リネーム・プラグイン停止がなかったか確認
+      if (this.unloaded || !this.fileExists(file)) return 'skipped';
+      if (!manual && !this.isEligible(file)) return 'skipped';
+      if (title === file.basename) return 'skipped';
+
+      const newPath = this.findFreePath(file, title);
+      if (!newPath) throw new TitleError('同じ名前のファイルが多すぎて名前を変更できません');
+      const oldPath = file.path;
+      await this.app.fileManager.renameFile(file, newPath);
+      this.lastRename = { file, oldPath, newPath: file.path };
+      new Notice(`タイトルを付けました：${file.basename}`);
+      return 'renamed';
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      console.error('[ja-auto-title]', msg);
+      if (!manual) {
+        this.pausedUntil = Date.now() + ERROR_PAUSE_MS;
+        new Notice(`Auto Title：${msg}\n（1分間、自動実行を止めます）`, 8000);
+      } else if (!quietErrors) {
+        new Notice(`Auto Title：${msg}`, 8000);
+      }
+      this.lastError = e;
+      return 'error';
+    }
+  }
+
+  confirmBatch() {
+    if (this.batchRunning) {
+      new Notice('まとめて名前付けは実行中です（もう一度コマンドを選ぶと中止できます）');
+      this.batchCancel = true;
+      return;
+    }
+    const targets = this.app.vault.getMarkdownFiles().filter((f) => this.isEligible(f));
+    if (targets.length === 0) {
+      new Notice('無題のノートは見つかりませんでした');
+      return;
+    }
+    const provider = PROVIDERS[this.settings.provider === 'claude' ? 'claude' : 'gemini'].label;
+    new ConfirmModal(
+      this.app,
+      `無題のノート ${targets.length}件 の本文を ${provider} に送り、名前を付けます。よろしいですか？\n` +
+        `（1件ずつ約${BATCH_INTERVAL_MS / 1000}秒間隔で進みます。途中で止めるには、もう一度このコマンドを選びます）`,
+      () => this.runBatch(targets)
+    ).open();
+  }
+
+  async runBatch(targets) {
+    this.batchRunning = true;
+    this.batchCancel = false;
+    let done = 0;
+    let stopped = '';
+    try {
+      for (const f of targets) {
+        if (this.batchCancel || this.unloaded) {
+          stopped = '中止しました';
+          break;
+        }
+        if (!this.fileExists(f) || !this.isEligible(f)) continue;
+        const result = await this.processFile(f, { manual: true, quietErrors: true });
+        if (result === 'renamed') done++;
+        if (result === 'error' && this.lastError && this.lastError.fatal) {
+          stopped = `エラーのため中止しました：${this.lastError.message}`;
+          break;
+        }
+        if (result === 'renamed' || result === 'error') {
+          await new Promise((r) => window.setTimeout(r, BATCH_INTERVAL_MS));
+        }
+      }
+    } finally {
+      this.batchRunning = false;
+      this.batchCancel = false;
+    }
+    new Notice(`${stopped ? stopped + '\n' : ''}${done} / ${targets.length}件に名前を付けました`, 8000);
+  }
+
+  async undoLast() {
+    const last = this.lastRename;
+    if (!last) {
+      new Notice('元に戻せるタイトル付けがありません');
+      return;
+    }
+    const { file, oldPath, newPath } = last;
+    if (!this.fileExists(file) || file.path !== newPath) {
+      new Notice('その後ファイルが移動・変更されたため、元に戻せません');
+      return;
+    }
+    if (this.app.vault.getAbstractFileByPath(oldPath)) {
+      new Notice('元の名前のファイルが既にあるため、元に戻せません');
+      return;
+    }
+    // 元に戻したノートは、このセッション中は自動で付け直さない
+    this.optedOut.add(file);
+    this.clearTimer(file);
+    await this.app.fileManager.renameFile(file, oldPath);
+    this.lastRename = null;
+    new Notice('元の名前に戻しました（このノートは、Obsidianを開き直すまで自動では付けません）');
+  }
+}
+
+/* ---------- 画面部品 ---------- */
+
+class ConfirmModal extends Modal {
+  constructor(app, message, onOk) {
+    super(app);
+    this.message = message;
+    this.onOk = onOk;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h3', { text: 'Japanese Auto Title' });
+    for (const line of this.message.split('\n')) contentEl.createEl('p', { text: line });
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText('やめる').onClick(() => this.close()))
+      .addButton((b) =>
+        b
+          .setButtonText('実行する')
+          .setCta()
+          .onClick(() => {
+            this.close();
+            this.onOk();
+          })
+      );
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class ModelSuggestModal extends SuggestModal {
+  constructor(app, models, onChoose) {
+    super(app);
+    this.models = models;
+    this.onChoose = onChoose;
+    this.setPlaceholder('使うモデルを選んでください');
+  }
+  getSuggestions(query) {
+    const q = query.toLowerCase();
+    return this.models.filter((m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q));
+  }
+  renderSuggestion(m, el) {
+    el.createEl('div', { text: m.label });
+    el.createEl('small', { text: m.id });
+  }
+  onChooseSuggestion(m) {
+    this.onChoose(m.id);
+  }
+}
+
+/* ---------- 設定画面 ---------- */
+
+class JaAutoTitleSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    const { containerEl } = this;
+    const plugin = this.plugin;
+    const s = plugin.settings;
+    containerEl.empty();
+
+    new Setting(containerEl).setName('AIの設定').setHeading();
+
+    new Setting(containerEl)
+      .setName('使うAI')
+      .setDesc('Geminiは無料枠で使えます。Claudeは日本語の質が高めですが有料です。')
+      .addDropdown((d) => {
+        for (const [k, v] of Object.entries(PROVIDERS)) d.addOption(k, v.label);
+        d.setValue(s.provider).onChange(async (v) => {
+          s.provider = v;
+          await plugin.saveSettings();
+          this.display();
+        });
+      });
+
+    const isClaude = s.provider === 'claude';
+    const keyNameField = isClaude ? 'claudeKeyName' : 'geminiKeyName';
+    const keyPlainField = isClaude ? 'claudeKeyPlain' : 'geminiKeyPlain';
+    const keyHelp = isClaude
+      ? 'console.anthropic.com の「API Keys」で作成したキー。'
+      : 'aistudio.google.com の「Get API key」で作成したキー（AIza… で始まる）。';
+
+    if (plugin.hasSecretStorage()) {
+      new Setting(containerEl)
+        .setName('APIキー')
+        .setDesc(
+          keyHelp +
+            'Obsidianのキーチェーンに保存され、設定ファイルには残りません。キーチェーンは端末ごとなので、iPhoneでも使う場合はiPhone側でも一度設定してください。'
+        )
+        .addComponent((el) =>
+          new SecretComponent(this.app, el).setValue(s[keyNameField] || '').onChange(async (v) => {
+            s[keyNameField] = v || '';
+            await plugin.saveSettings();
+          })
+        );
+    } else {
+      new Setting(containerEl)
+        .setName('APIキー')
+        .setDesc(
+          keyHelp +
+            '※このObsidianはキーチェーン機能に未対応のため、設定ファイル（同期される）に保存されます。Obsidianを最新版にすると、次回起動時に自動でキーチェーンへ移します。'
+        )
+        .addText((t) => {
+          t.inputEl.type = 'password';
+          t.setPlaceholder('APIキーを貼り付け')
+            .setValue(s[keyPlainField])
+            .onChange(async (v) => {
+              s[keyPlainField] = v.trim();
+              await plugin.saveSettings();
+            });
+        });
+    }
+
+    const modelField = isClaude ? 'claudeModel' : 'geminiModel';
+    const modelSetting = new Setting(containerEl)
+      .setName('モデル')
+      .setDesc(
+        isClaude
+          ? `既定: ${PROVIDERS.claude.defaultModel}（速くて安いモデル）`
+          : `既定: ${PROVIDERS.gemini.defaultModel}（常に最新の軽量モデルを指す名前）`
+      )
+      .addText((t) =>
+        t
+          .setPlaceholder(PROVIDERS[s.provider].defaultModel)
+          .setValue(s[modelField])
+          .onChange(async (v) => {
+            s[modelField] = v.trim() || PROVIDERS[s.provider].defaultModel;
+            await plugin.saveSettings();
+          })
+      );
+    if (!isClaude) {
+      modelSetting.addButton((b) =>
+        b.setButtonText('一覧から選ぶ').onClick(async () => {
+          const key = plugin.getApiKey('gemini');
+          if (!key) return new Notice('先にAPIキーを設定してください');
+          try {
+            const models = await listGeminiModels(key);
+            new ModelSuggestModal(this.app, models, async (id) => {
+              s.geminiModel = id;
+              await plugin.saveSettings();
+              this.display();
+            }).open();
+          } catch (e) {
+            new Notice(e.message, 8000);
+          }
+        })
+      );
+    }
+
+    new Setting(containerEl)
+      .setName('接続テスト')
+      .setDesc('見本のメモでタイトルを作ってみます。')
+      .addButton((b) =>
+        b.setButtonText('テストする').onClick(async () => {
+          b.setDisabled(true);
+          try {
+            const title = await plugin.generateTitle(SAMPLE_NOTE);
+            new Notice(`成功：「${title}」`, 8000);
+          } catch (e) {
+            new Notice(e.message, 8000);
+          } finally {
+            b.setDisabled(false);
+          }
+        })
+      );
+
+    new Setting(containerEl).setName('自動で付ける').setHeading();
+
+    new Setting(containerEl)
+      .setName('自動でタイトルを付ける')
+      .setDesc('無題のノートをこの端末で書いて手を止めると、自動で名前を付けます。オフでもコマンドや右クリックから使えます。')
+      .addToggle((t) =>
+        t.setValue(s.autoTitle).onChange(async (v) => {
+          s.autoTitle = v;
+          await plugin.saveSettings();
+        })
+      );
+
+    this.addNumber(containerEl, '待ち時間（秒）', '入力が止まってから、この秒数たつと付けます。', 'idleSeconds', 2, 120);
+    this.addNumber(containerEl, '最低文字数', '本文（記号・空白を除く）がこの文字数以上になったら付けます。', 'minChars', 1, 1000);
+    this.addNumber(containerEl, 'タイトルの最大文字数', `5〜${MAX_LENGTH_LIMIT}文字`, 'maxLength', 5, MAX_LENGTH_LIMIT);
+
+    new Setting(containerEl)
+      .setName('「無題」とみなす名前')
+      .setDesc('1行に1つ。後ろに数字が付いた名前（例：無題のファイル 2）も対象になります。')
+      .addTextArea((t) =>
+        t.setValue(s.placeholders).onChange(async (v) => {
+          s.placeholders = v;
+          await plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('対象外のフォルダ')
+      .setDesc('1行に1つ（例：Daily）。ノートのプロパティに auto-title: false と書いたノートも対象外になります。')
+      .addTextArea((t) =>
+        t.setValue(s.excludedFolders).onChange(async (v) => {
+          s.excludedFolders = v;
+          await plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('タイトルの付け方の追加指示')
+      .setDesc('例：「先頭に案件名を付ける」「体言止めにする」など。空欄でも動きます。')
+      .addTextArea((t) =>
+        t.setValue(s.extraInstruction).onChange(async (v) => {
+          s.extraInstruction = v;
+          await plugin.saveSettings();
+        })
+      );
+  }
+
+  addNumber(containerEl, name, desc, field, min, max) {
+    const s = this.plugin.settings;
+    new Setting(containerEl)
+      .setName(name)
+      .setDesc(desc)
+      .addText((t) => {
+        t.inputEl.type = 'number';
+        t.inputEl.min = String(min);
+        t.inputEl.max = String(max);
+        t.setValue(String(s[field])).onChange(async (v) => {
+          const n = Number(v);
+          if (Number.isFinite(n) && n >= min && n <= max) {
+            s[field] = Math.round(n);
+            await this.plugin.saveSettings();
+          }
+        });
+      });
+  }
+}
+
+module.exports = JaAutoTitlePlugin;
+// テスト用に純粋関数を公開
+module.exports._internal = {
+  isPlaceholderName,
+  stripFrontmatter,
+  prepareBody,
+  countMeaningfulChars,
+  sanitizeTitle,
+  buildSystemPrompt,
+  isExcludedPath,
+  joinPath,
+  callGemini,
+  callClaude,
+  listGeminiModels,
+};
