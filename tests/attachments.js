@@ -1,0 +1,422 @@
+'use strict';
+// 添付ファイル（画像・PDF など）の名前付けのテスト。obsidian モジュールはモック。
+const Module = require('module');
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+let requestLog = [];
+let nextResponse = null;
+const notices = [];
+const secrets = { gem: 'AIzaTEST', cla: 'sk-ant-TEST' };
+
+class TFile {
+  constructor(p, size, ctime) {
+    this.stat = { size: size || 1000, ctime: ctime || new Date(2026, 11, 3, 12, 2, 33).getTime(), mtime: 0 };
+    this.setPath(p);
+  }
+  setPath(p) {
+    this.path = p;
+    this.name = p.split('/').pop();
+    this.extension = this.name.includes('.') ? this.name.split('.').pop() : '';
+    this.basename = this.name.replace(/\.[^.]+$/, '');
+    const folder = p.split('/').slice(0, -1).join('/');
+    this.parent = { path: folder || '/', children: [] };
+  }
+}
+
+const mock = {
+  Plugin: class {
+    constructor(app) {
+      this.app = app;
+      this._data = null;
+    }
+    addSettingTab() {}
+    addCommand() {}
+    registerEvent() {}
+    registerDomEvent() {}
+    async loadData() {
+      return this._data;
+    }
+    async saveData(d) {
+      this._data = JSON.parse(JSON.stringify(d));
+    }
+  },
+  PluginSettingTab: class {},
+  Setting: class {},
+  Modal: class {
+    open() {
+      mock._lastModal = this;
+    }
+  },
+  SuggestModal: class {},
+  MarkdownView: class {},
+  Notice: class {
+    constructor(m) {
+      notices.push(m);
+    }
+  },
+  TFile,
+  normalizePath: (p) => p.replace(/\/+/g, '/').replace(/^\/|\/$/g, ''),
+  requestUrl: async (req) => {
+    requestLog.push(req);
+    return nextResponse(req);
+  },
+  arrayBufferToBase64: (b) => Buffer.from(b).toString('base64'),
+  SecretComponent: class {},
+};
+
+const origLoad = Module._load;
+Module._load = function (req, ...rest) {
+  if (req === 'obsidian') return mock;
+  return origLoad.call(this, req, ...rest);
+};
+global.document = {};
+global.window = { setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 3)), clearTimeout };
+
+const Plugin = require(path.join(__dirname, '..', 'main.js'));
+const I = Plugin._internal;
+const fx = (n) => {
+  const b = fs.readFileSync(path.join(__dirname, 'fixtures', n));
+  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- 純粋関数 ----------
+assert.strictEqual(I.attachmentKind('PNG'), 'image');
+assert.strictEqual(I.attachmentKind('pdf'), 'pdf');
+assert.strictEqual(I.attachmentKind('m4a'), 'audio');
+assert.strictEqual(I.attachmentKind('docx'), 'word');
+assert.strictEqual(I.attachmentKind('zip'), 'other');
+
+const pats = I.DEFAULT_ATTACH_PATTERNS.split('\n');
+for (const n of ['Pasted image 20261203120233', 'IMG_1234', 'スクリーンショット 2026-12-03 12.02.33', 'Screenshot 2026-12-03 at 12.02', 'image', 'image (1)', 'PXL_20261203_030233123', 'download (3)', '名称未設定', 'LINE_ALBUM_xxx']) {
+  assert(I.isMeaninglessName(n, pats, true), n);
+}
+for (const n of ['唐津城の夜景', '見積書_山田様', 'imagination', 'profile-photo-kei', 'filet']) {
+  // imagination / filet は image / file で始まるが、パターン「image」「image *」「file*」の扱いを確認
+  const r = I.isMeaninglessName(n, pats, true);
+  if (n === 'filet') assert.strictEqual(r, true, 'file* は file で始まる名前すべて'); // 既定パターンの仕様
+  else assert.strictEqual(r, false, n);
+}
+assert(I.isMeaninglessName('3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90', [], true));
+assert(I.isMeaninglessName('20261203_120233', [], true));
+assert(I.isMeaninglessName('1701234567890', [], true));
+assert(!I.isMeaninglessName('20261203_120233', [], false));
+assert(!I.isMeaninglessName('2026年の計画', [], true));
+assert(I.globToRegExp('a.b(1)*').test('a.b(1) x'));
+assert(!I.globToRegExp('a.b').test('axb'));
+
+assert.strictEqual(I.fallbackTitle('image', new Date(2026, 11, 3, 12, 2, 33).getTime()), '画像_2026-12-03_120233');
+assert.strictEqual(I.fallbackTitle('other', new Date(2026, 0, 5, 9, 4, 7).getTime()), 'ファイル_2026-01-05_090407');
+assert(I.isUnreadableAnswer('UNREADABLE'));
+assert(I.isUnreadableAnswer('「UNREADABLE」'));
+assert(!I.isUnreadableAnswer('唐津城'));
+
+// リンクの書き換え
+const RW = (t) => I.rewriteLinks(t, 'att/Pasted image 1.png', 'Pasted image 1.png', 'att/唐津城の夜景.png', '唐津城の夜景.png');
+assert.strictEqual(RW('a ![[Pasted image 1.png]] b'), 'a ![[唐津城の夜景.png]] b');
+assert.strictEqual(RW('![[Pasted image 1.png|300]]'), '![[唐津城の夜景.png|300]]');
+assert.strictEqual(RW('![[att/Pasted image 1.png]]'), '![[att/唐津城の夜景.png]]');
+assert.strictEqual(RW('![](att/Pasted%20image%201.png)'), '![](att/' + encodeURI('唐津城の夜景.png') + ')');
+assert.strictEqual(RW('![](<att/Pasted image 1.png>)'), '![](<att/唐津城の夜景.png>)');
+assert.strictEqual(RW('![x](../att/Pasted%20image%201.png)'), '![x](../att/' + encodeURI('唐津城の夜景.png') + ')');
+assert.strictEqual(RW('![[Pasted image 10.png]] と Pasted image 1.png という文字'), '![[Pasted image 10.png]] と Pasted image 1.png という文字');
+assert.strictEqual(RW('[[別のノート]] [リンク](https://example.com/Pasted image 1.png)'), '[[別のノート]] [リンク](https://example.com/Pasted image 1.png)');
+assert(I.textMentionsFile('![[Pasted image 1.png]]', { path: 'att/Pasted image 1.png', name: 'Pasted image 1.png' }));
+assert(I.textMentionsFile('![](att/Pasted%20image%201.png)', { path: 'att/Pasted image 1.png', name: 'Pasted image 1.png' }));
+assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', name: 'Pasted image 1.png' }));
+
+(async () => {
+  // ---------- Office から文字を取り出す ----------
+  const docx = await I.extractOfficeText(fx('sample.docx'), 'word');
+  assert(docx.includes('2026年度 唐津くんち 出店者募集のご案内'), docx);
+  assert(docx.includes('応募締切は8月31日です & 先着順'), docx);
+  const pptx = await I.extractOfficeText(fx('sample.pptx'), 'slides');
+  assert(pptx.indexOf('運用相談会') < pptx.indexOf('3つのコツ') && pptx.indexOf('3つのコツ') < pptx.indexOf('まとめ'), pptx);
+  const xlsx = await I.extractOfficeText(fx('sample.xlsx'), 'sheet');
+  assert(xlsx.includes('12月の売上') && xlsx.includes('経費&交通費') && xlsx.includes('商品名'), xlsx);
+  assert((await I.extractOfficeText(fx('stored.docx'), 'word')).includes('無圧縮の文書'));
+  await assert.rejects(() => I.extractOfficeText(fx('broken.docx'), 'word'));
+
+  // ---------- プラグイン統合 ----------
+  const files = new Map(); // path -> { f, content(text) | bin(ArrayBuffer) }
+  const add = (p, opts = {}) => {
+    const f = new TFile(p, opts.size, opts.ctime);
+    files.set(p, { f, content: opts.content || '', bin: opts.bin || new ArrayBuffer(16) });
+    return f;
+  };
+  // 開いているエディタ（貼り付け先のノート）
+  const editorState = { text: '', file: null };
+  const editor = {
+    getValue: () => editorState.text,
+    offsetToPos: (o) => o,
+    replaceRange: (t, from, to) => {
+      editorState.text = editorState.text.slice(0, from) + t + editorState.text.slice(to);
+    },
+  };
+  const app = {
+    secretStorage: { getSecret: (n) => secrets[n] || null, setSecret: (n, v) => (secrets[n] = v) },
+    vault: {
+      on: () => ({}),
+      getAbstractFileByPath: (p) => (files.get(p) || {}).f || null,
+      cachedRead: async (f) => files.get(f.path).content,
+      readBinary: async (f) => files.get(f.path).bin,
+      process: async (f, fn) => {
+        const r = files.get(f.path);
+        r.content = fn(r.content);
+        return r.content;
+      },
+      getMarkdownFiles: () => [...files.values()].map((x) => x.f).filter((f) => f.extension === 'md'),
+      getFiles: () => [...files.values()].map((x) => x.f),
+    },
+    metadataCache: {
+      getFileCache: () => ({ frontmatter: null }),
+      resolvedLinks: {},
+      getFirstLinkpathDest: () => null,
+    },
+    fileManager: {
+      // Obsidian の「リンクを自動更新」がオフの想定：名前だけ変わる
+      renameFile: async (f, newPath) => {
+        if (files.has(newPath)) throw new Error('Destination file already exists!');
+        const rec = files.get(f.path);
+        files.delete(f.path);
+        f.setPath(newPath);
+        files.set(newPath, rec);
+      },
+    },
+    workspace: {
+      getActiveFile: () => null,
+      on: () => ({}),
+      onLayoutReady: (cb) => cb(),
+      getLeavesOfType: () => (editorState.file ? [{ view: { file: editorState.file, editor } }] : []),
+    },
+  };
+
+  const p = new Plugin(app);
+  p._data = { geminiKeyName: 'gem', attachMode: 'meaningless' };
+  await p.onload();
+  assert.strictEqual(p.settings.attachMode, 'meaningless');
+  assert(p.settings.attachPatterns.includes('Pasted image *'));
+
+  const geminiOK = (text) => () => ({ status: 200, json: { candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] } });
+
+  // 1) この端末で貼り付けた画像 → AI の名前に変わり、ノートのリンクも直る
+  const note = add('メモ.md', { content: '' });
+  editorState.file = note;
+  const img = add('att/Pasted image 20261203120233.png', { bin: new Uint8Array([137, 80, 78, 71]).buffer });
+  editorState.text = '今日の写真\n![[Pasted image 20261203120233.png]]\n';
+  p.lastUserInputAt = Date.now();
+  nextResponse = geminiOK('唐津城と桜の遠景');
+  p.onFileCreated(img);
+  await sleep(80);
+  await p.chain;
+  assert.strictEqual(img.path, 'att/唐津城と桜の遠景.png', img.path);
+  assert.strictEqual(editorState.text, '今日の写真\n![[唐津城と桜の遠景.png]]\n', editorState.text);
+  const body = JSON.parse(requestLog[0].body);
+  const parts = body.contents[0].parts;
+  assert(parts[0].text.includes('元のファイル名: Pasted image 20261203120233.png'));
+  assert(parts[0].text.includes('貼り付け先のノート: メモ'));
+  assert.strictEqual(parts[1].inlineData.mimeType, 'image/png');
+  assert(body.systemInstruction.parts[0].text.includes('UNREADABLE'));
+  assert(notices.some((n) => n.includes('ファイル名を付けました')));
+
+  // 元に戻す（リンクも戻る）
+  await p.undoLast();
+  assert.strictEqual(img.path, 'att/Pasted image 20261203120233.png');
+  assert(editorState.text.includes('![[Pasted image 20261203120233.png]]'), editorState.text);
+  p.optedOut.clear();
+
+  // 2) 同期で届いたもの（この端末で操作していない） → 何もしない
+  requestLog = [];
+  const synced = add('att/Pasted image 20261203130000.png');
+  editorState.text += '![[Pasted image 20261203130000.png]]\n';
+  p.lastUserInputAt = 0;
+  p.onFileCreated(synced);
+  await sleep(80);
+  await p.chain;
+  assert.strictEqual(requestLog.length, 0);
+  assert.strictEqual(synced.name, 'Pasted image 20261203130000.png');
+
+  // 3) ノートに貼られていない（ファイル一覧に直接置いた）→ 何もしない
+  const loose = add('att/IMG_0001.jpg');
+  p.lastUserInputAt = Date.now();
+  p.onFileCreated(loose);
+  await sleep(80);
+  await p.chain;
+  assert.strictEqual(requestLog.length, 0);
+
+  // 4) 意味のある名前の新しいファイル → 「中身の分からない名前のときだけ」では対象外
+  const named = add('att/見積書_山田様.pdf');
+  editorState.text += '![[見積書_山田様.pdf]]\n';
+  p.lastUserInputAt = Date.now();
+  p.onFileCreated(named);
+  await sleep(80);
+  await p.chain;
+  assert.strictEqual(requestLog.length, 0);
+
+  // 5) AI が「読めない」→ 種類と日時の名前（ファイルができた日時）
+  const blank = add('att/image.png', { ctime: new Date(2026, 11, 3, 12, 2, 33).getTime() });
+  nextResponse = geminiOK('UNREADABLE');
+  assert.strictEqual(await p.processFile(blank, { manual: true }), 'fallback');
+  assert.strictEqual(blank.path, 'att/画像_2026-12-03_120233.png');
+  // 同じ日時のものがもう1つ → 重ならない
+  const blank2 = add('att/image (1).png', { ctime: new Date(2026, 11, 3, 12, 2, 33).getTime() });
+  blank2.parent.children = [blank, blank2];
+  assert.strictEqual(await p.processFile(blank2, { manual: true }), 'fallback');
+  assert.strictEqual(blank2.path, 'att/画像_2026-12-03_120233 2.png');
+
+  // 6) AI がファイルを受け付けない（400）→ 種類と日時
+  const bad = add('att/IMG_9999.png');
+  nextResponse = () => ({ status: 400, json: { error: { message: 'Unable to process input image' } } });
+  assert.strictEqual(await p.processFile(bad, { manual: true }), 'fallback');
+  assert(bad.basename.startsWith('画像_'), bad.path);
+
+  // 7) 回数上限（429）→ 名前は変えず、自動なら1分止める（日時名にはしない）
+  const lim = add('att/IMG_1111.png');
+  editorState.text += '![[IMG_1111.png]]\n';
+  p.lastUserInputAt = Date.now();
+  nextResponse = () => ({ status: 429, json: { error: { message: 'quota' } } });
+  assert.strictEqual(await p.processFile(lim, { manual: false, source: note }), 'error');
+  assert.strictEqual(lim.name, 'IMG_1111.png');
+  assert(p.pausedUntil > Date.now());
+  p.pausedUntil = 0;
+
+  // 8) 意味のある名前で読めない（手動）→ 名前は変えない
+  const zip = add('att/会計資料.zip');
+  assert.strictEqual(await p.processFile(zip, { manual: true }), 'unreadable');
+  assert.strictEqual(zip.name, '会計資料.zip');
+  // 意味のない名前で読めない種類 → 通信せずに日時名
+  requestLog = [];
+  const zip2 = add('att/download.zip');
+  assert.strictEqual(await p.processFile(zip2, { manual: true }), 'fallback');
+  assert.strictEqual(zip2.basename, 'ファイル_2026-12-03_120233');
+  assert.strictEqual(requestLog.length, 0);
+
+  // 9) AI が意味のない名前を返した → 日時名
+  const weird = add('att/IMG_2222.jpg');
+  nextResponse = geminiOK('IMG_2222');
+  assert.strictEqual(await p.processFile(weird, { manual: true }), 'fallback');
+
+  // 10) Word → 中身の文字を送る
+  requestLog = [];
+  const doc = add('att/document (2).docx', { bin: fx('sample.docx') });
+  nextResponse = geminiOK('2026年度 唐津くんち 出店者募集のご案内');
+  assert.strictEqual(await p.processFile(doc, { manual: true }), 'renamed');
+  assert.strictEqual(doc.name, '2026年度 唐津くんち 出店者募集のご案内.docx');
+  assert(JSON.parse(requestLog[0].body).contents[0].parts[1].text.includes('出店者募集'));
+
+  // 11) 大きすぎる PDF → 送らずに日時名
+  requestLog = [];
+  const big = add('att/scan001.pdf', { size: 40 * 1024 * 1024 });
+  assert.strictEqual(await p.processFile(big, { manual: true }), 'fallback');
+  assert.strictEqual(requestLog.length, 0);
+  assert(big.basename.startsWith('PDF_'));
+
+  // 12) テキスト系
+  const csv = add('att/download (1).csv', { content: '日付,商品,数量\n2026-12-01,有田焼マグ,3\n' });
+  nextResponse = geminiOK('有田焼マグの販売記録');
+  assert.strictEqual(await p.processFile(csv, { manual: true }), 'renamed');
+  assert.strictEqual(csv.name, '有田焼マグの販売記録.csv');
+
+  // 13) Claude：PDF は document、音声は送らずに日時名
+  p.settings.provider = 'claude';
+  p.settings.claudeKeyName = 'cla';
+  requestLog = [];
+  const pdf = add('att/scan002.pdf', { bin: new ArrayBuffer(10) });
+  nextResponse = () => ({ status: 200, json: { content: [{ type: 'text', text: '固定資産税の納税通知書' }], stop_reason: 'end_turn' } });
+  assert.strictEqual(await p.processFile(pdf, { manual: true }), 'renamed');
+  const cbody = JSON.parse(requestLog[0].body);
+  assert.strictEqual(cbody.messages[0].content[1].type, 'document');
+  assert.strictEqual(cbody.messages[0].content[1].source.media_type, 'application/pdf');
+  requestLog = [];
+  const voice = add('att/新規録音 3.m4a');
+  assert.strictEqual(await p.processFile(voice, { manual: true }), 'fallback');
+  assert.strictEqual(requestLog.length, 0);
+  assert(voice.basename.startsWith('音声_'));
+  // Claude で HEIC（縮小できない環境）→ 日時名
+  const heic = add('att/IMG_3333.heic');
+  assert.strictEqual(await p.processFile(heic, { manual: true }), 'fallback');
+
+  // 14) Gemini なら音声も送る
+  p.settings.provider = 'gemini';
+  requestLog = [];
+  const voice2 = add('att/Recording 5.m4a');
+  nextResponse = geminiOK('工務店さんとの打ち合わせメモ');
+  assert.strictEqual(await p.processFile(voice2, { manual: true }), 'renamed');
+  assert.strictEqual(JSON.parse(requestLog[0].body).contents[0].parts[1].inlineData.mimeType, 'audio/mp4');
+
+  // 15) 開いていないノートのリンク（マークダウン形式・エンコード済み）も直す
+  const other = add('別ノート.md', { content: '資料: ![](att/Pasted%20image%2020261203140000.png)\n' });
+  const pic = add('att/Pasted image 20261203140000.png');
+  app.metadataCache.resolvedLinks = { '別ノート.md': { 'att/Pasted image 20261203140000.png': 1 } };
+  nextResponse = geminiOK('会議室のホワイトボード');
+  assert.strictEqual(await p.processFile(pic, { manual: true }), 'renamed');
+  assert.strictEqual(files.get('別ノート.md').content, '資料: ![](att/' + encodeURI('会議室のホワイトボード.png') + ')\n');
+  app.metadataCache.resolvedLinks = {};
+
+  // 同じ名前の別ファイルが残っていて古いリンクがまだ有効なら、触らない
+  const other2 = add('別ノート2.md', { content: '![[image.png]]\n' });
+  const dup = add('x/image.png');
+  app.metadataCache.resolvedLinks = { '別ノート2.md': { 'x/image.png': 1 } };
+  app.metadataCache.getFirstLinkpathDest = () => ({ path: 'y/image.png' });
+  nextResponse = geminiOK('別の画像');
+  await p.processFile(dup, { manual: true });
+  assert.strictEqual(files.get('別ノート2.md').content, '![[image.png]]\n');
+  app.metadataCache.getFirstLinkpathDest = () => null;
+  app.metadataCache.resolvedLinks = {};
+
+  // 16) 「付けない」設定なら、貼り付けても何もしない
+  p.settings.attachMode = 'off';
+  requestLog = [];
+  const off = add('att/Pasted image 20261203150000.png');
+  editorState.text += '![[Pasted image 20261203150000.png]]\n';
+  p.lastUserInputAt = Date.now();
+  p.onFileCreated(off);
+  await sleep(50);
+  await p.chain;
+  assert.strictEqual(requestLog.length, 0);
+  p.settings.attachMode = 'meaningless';
+
+  // 17) この端末にキーが無い → 自動では送らず、お知らせ1回
+  p.settings.geminiKeyName = '';
+  p.missingKeyWarned = false;
+  const before = notices.length;
+  const nokey = add('att/Pasted image 20261203160000.png');
+  editorState.text += '![[Pasted image 20261203160000.png]]\n';
+  p.lastUserInputAt = Date.now();
+  p.onFileCreated(nokey);
+  await sleep(80);
+  await p.chain;
+  assert.strictEqual(nokey.name, 'Pasted image 20261203160000.png');
+  assert.strictEqual(notices.slice(before).filter((n) => n.includes('端末ごとに必要')).length, 1);
+  p.settings.geminiKeyName = 'gem';
+
+  // 18) まとめて名前付け（添付）：意味のない名前だけが対象、401 で止まる
+  for (const [k, v] of [...files.entries()]) if (v.f.extension !== 'md') files.delete(k);
+  add('att/IMG_0101.jpg');
+  add('att/IMG_0102.jpg');
+  add('att/IMG_0103.jpg');
+  add('att/領収書_12月.pdf');
+  p.confirmBatch('attachments');
+  assert(mock._lastModal.message.includes('3件'), mock._lastModal.message);
+  requestLog = [];
+  nextResponse = () => ({ status: 401, json: { error: { message: 'bad key' } } });
+  await p.runBatch(p.batchTargets('attachments'), 'attachments');
+  assert.strictEqual(requestLog.length, 1, '401 で止まる');
+  assert(notices[notices.length - 1].includes('中止しました'));
+  let n = 0;
+  nextResponse = () => geminiOK(`写真その${++n}`)();
+  await p.runBatch(p.batchTargets('attachments'), 'attachments');
+  assert(notices[notices.length - 1].includes('3 / 3件'), notices[notices.length - 1]);
+  assert(files.has('att/領収書_12月.pdf'));
+
+  // キーが通知・設定ファイルに出ていない
+  const allText = JSON.stringify(notices) + JSON.stringify(p._data);
+  for (const k of ['AIzaTEST', 'sk-ant-TEST']) assert(!allText.includes(k), 'キー漏れ: ' + k);
+
+  console.log('ATTACHMENT TESTS PASSED');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

@@ -1,8 +1,11 @@
-- Make it explicit that the API key must be set on each device:
-  - The settings tab now shows "この端末：設定済み／未設定" at the top
-  - A one-time notice on startup (and when you write an untitled note) if this device has no API key
-  - On a device without a key, auto mode no longer shows repeated errors or pauses
-  - Option to mute the reminder on a device you don't want to use (stored only on that device)
-- README: per-device setup is stated at the top
+Beta: attachment naming (off by default).
 
-APIキーは端末ごとに設定が必要なことを、設定画面のいちばん上とお知らせで明示するようにしました。
+- Name pasted images, PDFs, Word/Excel/PowerPoint files, text files and (Gemini only) audio/video by reading their content
+- Unreadable files get a unique name from their type and creation time, e.g. 画像_2026-12-03_120233.png
+- By default only files with meaningless names (Pasted image …, IMG_1234, スクリーンショット …) are renamed; meaningful names are never replaced by date names
+- Only files pasted or dropped into a note on this device are renamed automatically (synced files are ignored)
+- Links in notes are repaired after renaming even if "Automatically update internal links" is off
+- New command: batch-name attachments with meaningless names
+- Settings: Settings → Japanese Auto Title → 添付ファイル（画像・PDFなど）
+
+ベータ版：画像・PDF・Office文書などの中身をAIが読んで名前を付ける機能を追加しました（初期設定はオフ）。読めないときは「種類_日付_時刻」で重ならない名前にします。
