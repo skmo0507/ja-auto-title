@@ -64,6 +64,7 @@ const mock = {
   },
   arrayBufferToBase64: (b) => Buffer.from(b).toString('base64'),
   SecretComponent: class {},
+  Platform: { isMobile: false },
 };
 
 const origLoad = Module._load;
@@ -71,7 +72,19 @@ Module._load = function (req, ...rest) {
   if (req === 'obsidian') return mock;
   return origLoad.call(this, req, ...rest);
 };
-global.document = {};
+// 画像の縮小（ブラウザ機能）のモック。HEIC だけは読めない端末という想定
+const bitmapCalls = [];
+global.createImageBitmap = async (blob, opts) => {
+  bitmapCalls.push({ type: blob.type, opts });
+  if (/heic/.test(blob.type)) throw new Error('decode failed');
+  return { width: 4032, height: 3024, close() {} };
+};
+global.document = {
+  createElement: () => ({
+    getContext: () => ({ fillRect() {}, drawImage() {} }),
+    toBlob: (cb) => cb(new Blob(['small-jpeg'])),
+  }),
+};
 global.window = { setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 3)), clearTimeout };
 
 const Plugin = require(path.join(__dirname, '..', 'main.js'));
@@ -90,28 +103,39 @@ assert.strictEqual(I.attachmentKind('docx'), 'word');
 assert.strictEqual(I.attachmentKind('zip'), 'other');
 
 const pats = I.DEFAULT_ATTACH_PATTERNS.split('\n');
-for (const n of ['Pasted image 20261203120233', 'IMG_1234', 'スクリーンショット 2026-12-03 12.02.33', 'Screenshot 2026-12-03 at 12.02', 'image', 'image (1)', 'PXL_20261203_030233123', 'download (3)', '名称未設定', 'LINE_ALBUM_xxx']) {
+for (const n of ['Pasted image 20261203120233', 'IMG_1234', 'IMG_1234 2', 'IMG-20261203-WA0001', 'スクリーンショット 2026-12-03 12.02.33', 'Screenshot 2026-12-03 at 12.02.33', 'Screen Shot 2026-12-03 at 12.02.33', 'image', 'image (1)', 'image-2', 'PXL_20261203_030233123', 'DSC00123', 'download (3)', '名称未設定', '名称未設定 2', 'Untitled', 'scan001', '新規録音 3', 'Recording 5', 'photo']) {
   assert(I.isMeaninglessName(n, pats, true), n);
 }
-for (const n of ['唐津城の夜景', '見積書_山田様', 'imagination', 'profile-photo-kei', 'filet']) {
-  // imagination / filet は image / file で始まるが、パターン「image」「image *」「file*」の扱いを確認
-  const r = I.isMeaninglessName(n, pats, true);
-  if (n === 'filet') assert.strictEqual(r, true, 'file* は file で始まる名前すべて'); // 既定パターンの仕様
-  else assert.strictEqual(r, false, n);
+// 言葉が入った名前は「意味のある名前」（レビューで見つかった例）
+for (const n of ['唐津城の夜景', '見積書_山田様', 'imagination', 'profile-photo-kei', 'filet', 'photosynthesis-diagram', 'document-retention-policy', 'file-format-spec', 'scanner_manual', 'Voice of Customer 2025', 'Recording studio contract', 'DSCR計算', 'line_chart_sales', 'image-of-karatsu-castle', 'Untitled Goose design', 'downloads-howto', 'IMG_唐津城', 'photo_祖母の結婚式', 'Screenshot 2026 LINE設定画面', 'file_utils']) {
+  assert.strictEqual(I.isMeaninglessName(n, pats, true), false, n);
 }
 assert(I.isMeaninglessName('3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90', [], true));
 assert(I.isMeaninglessName('20261203_120233', [], true));
 assert(I.isMeaninglessName('1701234567890', [], true));
 assert(!I.isMeaninglessName('20261203_120233', [], false));
 assert(!I.isMeaninglessName('2026年の計画', [], true));
-assert(I.globToRegExp('a.b(1)*').test('a.b(1) x'));
+assert(I.globToRegExp('a.b(1)*').test('a.b(1) 2'));
+assert(!I.globToRegExp('a.b(1)*').test('a.b(1) x'), '* は数字・記号だけ');
 assert(!I.globToRegExp('a.b').test('axb'));
 
 assert.strictEqual(I.fallbackTitle('image', new Date(2026, 11, 3, 12, 2, 33).getTime()), '画像_2026-12-03_120233');
 assert.strictEqual(I.fallbackTitle('other', new Date(2026, 0, 5, 9, 4, 7).getTime()), 'ファイル_2026-01-05_090407');
 assert(I.isUnreadableAnswer('UNREADABLE'));
 assert(I.isUnreadableAnswer('「UNREADABLE」'));
+assert(I.isUnreadableAnswer('**UNREADABLE**'));
+assert(I.isUnreadableAnswer('`UNREADABLE`'));
+assert(I.isUnreadableAnswer('申し訳ありませんが、この画像は読み取れません'));
+assert(I.isUnreadableAnswer("I'm unable to see the image"));
 assert(!I.isUnreadableAnswer('唐津城'));
+
+// 400 の見分け：中身の問題だけ「読めない」、残高不足・地域制限などはエラー
+assert(I.isContentError('Gemini', 400, 'INVALID_ARGUMENT', 'Unable to process input image. Please retry or report'));
+assert(!I.isContentError('Gemini', 400, 'FAILED_PRECONDITION', 'User location is not supported for the API use.'));
+assert(!I.isContentError('Gemini', 400, 'INVALID_ARGUMENT', 'API key not valid. Please pass a valid API key.'));
+assert(I.isContentError('Claude', 400, 'invalid_request_error', 'Could not process image'));
+assert(!I.isContentError('Claude', 400, 'invalid_request_error', 'Your credit balance is too low to access the Anthropic API.'));
+assert(!I.isContentError('Claude', 429, 'rate_limit_error', 'image'));
 
 // リンクの書き換え
 const RW = (t) => I.rewriteLinks(t, 'att/Pasted image 1.png', 'Pasted image 1.png', 'att/唐津城の夜景.png', '唐津城の夜景.png');
@@ -123,6 +147,13 @@ assert.strictEqual(RW('![](<att/Pasted image 1.png>)'), '![](<att/唐津城の�
 assert.strictEqual(RW('![x](../att/Pasted%20image%201.png)'), '![x](../att/' + encodeURI('唐津城の夜景.png') + ')');
 assert.strictEqual(RW('![[Pasted image 10.png]] と Pasted image 1.png という文字'), '![[Pasted image 10.png]] と Pasted image 1.png という文字');
 assert.strictEqual(RW('[[別のノート]] [リンク](https://example.com/Pasted image 1.png)'), '[[別のノート]] [リンク](https://example.com/Pasted image 1.png)');
+// コードの中のリンク風の文字は触らない
+const fenced = '```\n![[Pasted image 1.png]]\n```\n`![[Pasted image 1.png]]` と ![[Pasted image 1.png]]';
+assert.strictEqual(RW(fenced), '```\n![[Pasted image 1.png]]\n```\n`![[Pasted image 1.png]]` と ![[唐津城の夜景.png]]');
+// タイトル付きのマークダウンリンク
+assert.strictEqual(RW('![図](att/Pasted%20image%201.png "説明")'), '![図](att/' + encodeURI('唐津城の夜景.png') + ' "説明")');
+// 大文字小文字だけ違う書き方
+assert.strictEqual(RW('![[pasted image 1.PNG]]'), '![[pasted image 1.PNG]]', '許可リストなしでは完全一致のみ');
 assert(I.textMentionsFile('![[Pasted image 1.png]]', { path: 'att/Pasted image 1.png', name: 'Pasted image 1.png' }));
 assert(I.textMentionsFile('![](att/Pasted%20image%201.png)', { path: 'att/Pasted image 1.png', name: 'Pasted image 1.png' }));
 assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', name: 'Pasted image 1.png' }));
@@ -138,6 +169,8 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   assert(xlsx.includes('12月の売上') && xlsx.includes('経費&交通費') && xlsx.includes('商品名'), xlsx);
   assert((await I.extractOfficeText(fx('stored.docx'), 'word')).includes('無圧縮の文書'));
   await assert.rejects(() => I.extractOfficeText(fx('broken.docx'), 'word'));
+  // 圧縮爆弾（30MB に展開される文書）は途中でやめる
+  await assert.rejects(() => I.extractOfficeText(fx('bomb.docx'), 'word'), /大きすぎ/);
 
   // ---------- プラグイン統合 ----------
   const files = new Map(); // path -> { f, content(text) | bin(ArrayBuffer) }
@@ -153,6 +186,10 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
     offsetToPos: (o) => o,
     replaceRange: (t, from, to) => {
       editorState.text = editorState.text.slice(0, from) + t + editorState.text.slice(to);
+    },
+    transaction: ({ changes }) => {
+      // 後ろから順に適用（linkChanges は後ろから並べて返す）
+      for (const c of changes) editorState.text = editorState.text.slice(0, c.from) + c.text + editorState.text.slice(c.to);
     },
   };
   const app = {
@@ -173,7 +210,11 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
     metadataCache: {
       getFileCache: () => ({ frontmatter: null }),
       resolvedLinks: {},
-      getFirstLinkpathDest: () => null,
+      // リンクの行き先を探す（パスの完全一致 → 名前の一致）
+      getFirstLinkpathDest: (linkpath) => {
+        const all = [...files.values()].map((x) => x.f);
+        return all.find((f) => f.path === linkpath) || all.find((f) => f.path.endsWith('/' + linkpath) || f.name === linkpath) || null;
+      },
     },
     fileManager: {
       // Obsidian の「リンクを自動更新」がオフの想定：名前だけ変わる
@@ -206,7 +247,7 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   editorState.file = note;
   const img = add('att/Pasted image 20261203120233.png', { bin: new Uint8Array([137, 80, 78, 71]).buffer });
   editorState.text = '今日の写真\n![[Pasted image 20261203120233.png]]\n';
-  p.lastUserInputAt = Date.now();
+  p.recentPaste = { time: Date.now(), file: note };
   nextResponse = geminiOK('唐津城と桜の遠景');
   p.onFileCreated(img);
   await sleep(80);
@@ -217,7 +258,9 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   const parts = body.contents[0].parts;
   assert(parts[0].text.includes('元のファイル名: Pasted image 20261203120233.png'));
   assert(parts[0].text.includes('貼り付け先のノート: メモ'));
-  assert.strictEqual(parts[1].inlineData.mimeType, 'image/png');
+  assert.strictEqual(parts[1].inlineData.mimeType, 'image/jpeg', '縮小した JPEG だけを送る');
+  assert.strictEqual(Buffer.from(parts[1].inlineData.data, 'base64').toString(), 'small-jpeg');
+  assert.strictEqual(bitmapCalls[0].opts.resizeWidth, 1568, '読み込みながら縮小する');
   assert(body.systemInstruction.parts[0].text.includes('UNREADABLE'));
   assert(notices.some((n) => n.includes('ファイル名を付けました')));
 
@@ -231,7 +274,7 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   requestLog = [];
   const synced = add('att/Pasted image 20261203130000.png');
   editorState.text += '![[Pasted image 20261203130000.png]]\n';
-  p.lastUserInputAt = 0;
+  p.recentPaste = null;
   p.onFileCreated(synced);
   await sleep(80);
   await p.chain;
@@ -240,7 +283,7 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
 
   // 3) ノートに貼られていない（ファイル一覧に直接置いた）→ 何もしない
   const loose = add('att/IMG_0001.jpg');
-  p.lastUserInputAt = Date.now();
+  p.recentPaste = { time: Date.now(), file: note };
   p.onFileCreated(loose);
   await sleep(80);
   await p.chain;
@@ -249,7 +292,7 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   // 4) 意味のある名前の新しいファイル → 「中身の分からない名前のときだけ」では対象外
   const named = add('att/見積書_山田様.pdf');
   editorState.text += '![[見積書_山田様.pdf]]\n';
-  p.lastUserInputAt = Date.now();
+  p.recentPaste = { time: Date.now(), file: note };
   p.onFileCreated(named);
   await sleep(80);
   await p.chain;
@@ -268,14 +311,29 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
 
   // 6) AI がファイルを受け付けない（400）→ 種類と日時
   const bad = add('att/IMG_9999.png');
-  nextResponse = () => ({ status: 400, json: { error: { message: 'Unable to process input image' } } });
+  nextResponse = () => ({ status: 400, json: { error: { message: 'Unable to process input image', status: 'INVALID_ARGUMENT' } } });
   assert.strictEqual(await p.processFile(bad, { manual: true }), 'fallback');
   assert(bad.basename.startsWith('画像_'), bad.path);
+
+  // 地域制限・課金など（400 でも中身の問題ではない）→ エラー。日時名にはしない
+  const geo = add('att/IMG_7777.png');
+  nextResponse = () => ({ status: 400, json: { error: { message: 'User location is not supported for the API use.', status: 'FAILED_PRECONDITION' } } });
+  assert.strictEqual(await p.processFile(geo, { manual: true }), 'error');
+  assert.strictEqual(geo.name, 'IMG_7777.png');
+
+  // AI が断りの文を返した／飾り付きの UNREADABLE → 日時名
+  const refuse = add('att/IMG_7778.png');
+  nextResponse = geminiOK('申し訳ありませんが、この画像の内容は判読できません。');
+  assert.strictEqual(await p.processFile(refuse, { manual: true }), 'fallback');
+  const deco = add('att/IMG_7779.png');
+  nextResponse = geminiOK('**UNREADABLE**');
+  assert.strictEqual(await p.processFile(deco, { manual: true }), 'fallback');
+  assert(!files.has('att/UNREADABLE.png'));
 
   // 7) 回数上限（429）→ 名前は変えず、自動なら1分止める（日時名にはしない）
   const lim = add('att/IMG_1111.png');
   editorState.text += '![[IMG_1111.png]]\n';
-  p.lastUserInputAt = Date.now();
+  p.recentPaste = { time: Date.now(), file: note };
   nextResponse = () => ({ status: 429, json: { error: { message: 'quota' } } });
   assert.strictEqual(await p.processFile(lim, { manual: false, source: note }), 'error');
   assert.strictEqual(lim.name, 'IMG_1111.png');
@@ -286,11 +344,14 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   const zip = add('att/会計資料.zip');
   assert.strictEqual(await p.processFile(zip, { manual: true }), 'unreadable');
   assert.strictEqual(zip.name, '会計資料.zip');
-  // 意味のない名前で読めない種類 → 通信せずに日時名
+  // スクリプトや ZIP など（画像・PDF・Office・音声・動画以外）は、意味のない名前でも日時名にしない
   requestLog = [];
   const zip2 = add('att/download.zip');
-  assert.strictEqual(await p.processFile(zip2, { manual: true }), 'fallback');
-  assert.strictEqual(zip2.basename, 'ファイル_2026-12-03_120233');
+  assert.strictEqual(await p.processFile(zip2, { manual: true }), 'unreadable');
+  assert.strictEqual(zip2.name, 'download.zip');
+  const js = add('scripts/file (2).js');
+  assert.strictEqual(await p.processFile(js, { manual: true }), 'unreadable');
+  assert.strictEqual(js.name, 'file (2).js');
   assert.strictEqual(requestLog.length, 0);
 
   // 9) AI が意味のない名前を返した → 日時名
@@ -355,15 +416,15 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   assert.strictEqual(files.get('別ノート.md').content, '資料: ![](att/' + encodeURI('会議室のホワイトボード.png') + ')\n');
   app.metadataCache.resolvedLinks = {};
 
-  // 同じ名前の別ファイルが残っていて古いリンクがまだ有効なら、触らない
-  const other2 = add('別ノート2.md', { content: '![[image.png]]\n' });
-  const dup = add('x/image.png');
-  app.metadataCache.resolvedLinks = { '別ノート2.md': { 'x/image.png': 1 } };
-  app.metadataCache.getFirstLinkpathDest = () => ({ path: 'y/image.png' });
+  // 同じ名前の画像が別のフォルダにある：このファイルを指すリンクだけ直す
+  const yImg = add('y/image.png');
+  const xImg = add('x/image.png');
+  add('別ノート2.md', { content: '![[x/image.png]] と ![[image.png]]\n' });
+  app.metadataCache.resolvedLinks = { '別ノート2.md': { 'x/image.png': 1, 'y/image.png': 1 } };
   nextResponse = geminiOK('別の画像');
-  await p.processFile(dup, { manual: true });
-  assert.strictEqual(files.get('別ノート2.md').content, '![[image.png]]\n');
-  app.metadataCache.getFirstLinkpathDest = () => null;
+  assert.strictEqual(await p.processFile(xImg, { manual: true }), 'renamed');
+  assert.strictEqual(files.get('別ノート2.md').content, '![[x/別の画像.png]] と ![[image.png]]\n', files.get('別ノート2.md').content);
+  assert.strictEqual(yImg.name, 'image.png');
   app.metadataCache.resolvedLinks = {};
 
   // 16) 「付けない」設定なら、貼り付けても何もしない
@@ -371,7 +432,7 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   requestLog = [];
   const off = add('att/Pasted image 20261203150000.png');
   editorState.text += '![[Pasted image 20261203150000.png]]\n';
-  p.lastUserInputAt = Date.now();
+  p.recentPaste = { time: Date.now(), file: note };
   p.onFileCreated(off);
   await sleep(50);
   await p.chain;
@@ -384,7 +445,7 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   const before = notices.length;
   const nokey = add('att/Pasted image 20261203160000.png');
   editorState.text += '![[Pasted image 20261203160000.png]]\n';
-  p.lastUserInputAt = Date.now();
+  p.recentPaste = { time: Date.now(), file: note };
   p.onFileCreated(nokey);
   await sleep(80);
   await p.chain;
@@ -398,6 +459,10 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   add('att/IMG_0102.jpg');
   add('att/IMG_0103.jpg');
   add('att/領収書_12月.pdf');
+  add('scripts/file_utils.js');
+  add('scripts/file (3).js');
+  add('download.sh');
+  add('att/download (4).csv');
   p.confirmBatch('attachments');
   assert(mock._lastModal.message.includes('3件'), mock._lastModal.message);
   requestLog = [];
@@ -410,6 +475,15 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   await p.runBatch(p.batchTargets('attachments'), 'attachments');
   assert(notices[notices.length - 1].includes('3 / 3件'), notices[notices.length - 1]);
   assert(files.has('att/領収書_12月.pdf'));
+  assert(files.has('scripts/file (3).js') && files.has('download.sh') && files.has('att/download (4).csv'), 'スクリプト・テキストは対象外');
+
+  // まとめて実行：AI が3件続けてファイルを受け付けない → 止める
+  for (let i = 1; i <= 6; i++) add(`att/IMG_50${i}.png`);
+  requestLog = [];
+  nextResponse = () => ({ status: 400, json: { error: { message: 'Unable to process input image', status: 'INVALID_ARGUMENT' } } });
+  await p.runBatch(p.batchTargets('attachments'), 'attachments');
+  assert.strictEqual(requestLog.length, 3, '3件で止まる');
+  assert(notices[notices.length - 1].includes('3件続けて'), notices[notices.length - 1]);
 
   // キーが通知・設定ファイルに出ていない
   const allText = JSON.stringify(notices) + JSON.stringify(p._data);

@@ -23,11 +23,11 @@ Obsidianで新しく作った「無題のファイル」を、AIが内容から�
 - API keys are stored in Obsidian's **Keychain (SecretStorage)**, never in plugin settings or synced files
 - Exclude folders, or opt out per note with `auto-title: false` in properties
 - Customize title length and add your own instructions (e.g. "prefix the project name")
-- **Attachments (opt-in):** name pasted images, PDFs, Word/Excel/PowerPoint files, text files and (Gemini only) audio/video by reading their content. Unreadable files get a unique name from their type and creation time, such as `画像_2026-12-03_120233.png`. Only files with meaningless names (`Pasted image …`, `IMG_1234`, `スクリーンショット …`) are renamed by default, and links in your notes are kept working.
+- **Attachments (opt-in):** name pasted images, PDFs, Word/Excel/PowerPoint files and (Gemini only) audio/video by reading their content. Unreadable files get a unique name from their type and creation time, such as `画像_2026-12-03_120233.png`. Only files with meaningless names (`Pasted image 2026…`, `IMG_1234`, `スクリーンショット 2026-…`) are renamed by default, only when pasted or dropped on this device, and links in your notes are kept working. Scripts, text and other files are never renamed automatically.
 
 ## Disclosures
 
-- **Network use:** The note's text (without front matter, comments, and embedded images; up to about 8,000 characters) is sent to the AI service you choose, only when a title is generated. If you turn on attachment naming (off by default), the content of the attachment (a downscaled image, the PDF, the text of an Office or text file, or audio/video with Gemini) is sent as well:
+- **Network use:** The note's text (without front matter, comments, and embedded images; up to about 8,000 characters) is sent to the AI service you choose, only when a title is generated. If you turn on attachment naming (off by default), the content of the attachment (a downscaled JPEG copy of an image — never the original file with its metadata —, the PDF, the text of an Office file, or audio/video with Gemini), its original file name and the name of the note it was pasted into are sent as well:
   - Google Gemini API (`generativelanguage.googleapis.com`), or
   - Anthropic Claude API (`api.anthropic.com`).
   No other network requests are made. No telemetry.
@@ -73,7 +73,9 @@ The Keychain is per device, so set the key once on each device you use. The top 
 - 対象外のフォルダ、ノートごとの除外（プロパティに `auto-title: false`）、タイトルの最大文字数、追加の指示（例：「先頭に案件名を付ける」）を設定可能
 - **添付ファイルにも名前を付ける（設定でオン）**：ノートに貼り付けた画像・PDF・Word/Excel/PowerPoint・テキストファイル・（Geminiのみ）音声や動画の中身をAIが読んで、ファイル名を付けます
   - 中身が読めないときは「画像_2026-12-03_120233.png」のように、**種類とファイルができた日時で重ならない名前**にします
-  - 既定では「Pasted image …」「IMG_1234」「スクリーンショット …」のような**中身の分からない名前のファイルだけ**が対象。意味のある名前は変えません
+  - 既定では「Pasted image 2026…」「IMG_1234」「スクリーンショット 2026-…」のような**数字や日時だけの名前のファイルだけ**が対象。「IMG_唐津城」のように言葉が入った名前は変えません
+  - **この端末でノートに貼り付け・ドロップしたファイル（スマホでは添付したファイル）だけ**が対象。同期で届いたファイルには反応しません
+  - スクリプト・テキスト・ZIPなどのファイルは自動では変えません（右クリックから個別に付けることはできます）
   - 名前を変えても、ノートの中のリンク（画像の埋め込み）が切れないように直します
   - コマンド「中身の分からない名前の添付ファイルをまとめて名前付けする」で、溜まった画像なども一括処理できます
 
@@ -104,15 +106,15 @@ The Keychain is per device, so set the key once on each device you use. The top 
 | 対象外のフォルダ | なし | デイリーノートのフォルダなど |
 | 追加の指示 | なし | タイトルの付け方の好みを自由に |
 | 添付ファイルに自動で名前を付ける | 付けない | 「中身の分からない名前のときだけ」「貼り付けたファイルすべて」から選ぶ |
-| 中身の分からない名前のパターン | Pasted image *、IMG_*、スクリーンショット* など | 1行に1つ、* は何でも |
+| 中身の分からない名前のパターン | Pasted image *、IMG*、スクリーンショット* など | 1行に1つ。* は数字・空白・記号だけに当たる |
 | 英数字・日時だけの名前も対象にする | オン | 例：20261203_120233 |
 | 読めないときは種類と日時で名前を付ける | オン | 例：画像_2026-12-03_120233.png |
-| 送るファイルの上限 | 15MB | これより大きいPDF・音声・動画は送らない |
+| 送るファイルの上限 | 15MB | これより大きいPDF・音声・動画は送らない（Geminiは14MB、スマホは10MBまでに自動で抑える） |
 
 ### 通信とプライバシーについて
 
 - タイトルを作るときだけ、ノートの本文（プロパティ・コメント・画像埋め込みを除き、最大約8,000文字）を、選んだAI（Google Gemini API または Anthropic Claude API）に送ります。それ以外の通信や利用状況の収集は一切ありません。
-- 添付ファイルの名前付けをオンにした場合（初期設定はオフ）は、そのファイルの中身（縮小した画像、PDF、Office・テキストファイルの文字、Geminiの場合は音声・動画）も送ります。
+- 添付ファイルの名前付けをオンにした場合（初期設定はオフ）は、そのファイルの中身（画像は縮小したJPEGのコピーだけで、撮影場所などの情報を含む元の画像は送りません／PDF／Officeファイルの文字／Geminiの場合は音声・動画）と、元のファイル名・貼り付け先のノート名も送ります。
 - 各サービスのAPIキー（アカウント）が必要です。Geminiは無料枠あり、Claudeは有料です。
 - Geminiの無料枠では、送った内容がGoogleのサービス改善に使われる場合があります。機密性の高いメモは「対象外のフォルダ」に入れるか、有料枠を使ってください。
 
