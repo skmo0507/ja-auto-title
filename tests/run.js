@@ -35,6 +35,7 @@ const mock = {
       (this.commands = this.commands || []).push(c);
     }
     registerEvent() {}
+    registerDomEvent() {}
     async loadData() {
       return this._data;
     }
@@ -62,6 +63,8 @@ const mock = {
     return nextResponse(req);
   },
   SecretComponent: class {},
+  MarkdownView: class {},
+  arrayBufferToBase64: (b) => Buffer.from(b).toString('base64'),
 };
 
 const origLoad = Module._load;
@@ -69,6 +72,7 @@ Module._load = function (req, ...rest) {
   if (req === 'obsidian') return mock;
   return origLoad.call(this, req, ...rest);
 };
+global.document = {};
 global.window = { setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 5)), clearTimeout };
 
 const Plugin = require(require('path').join(__dirname, '..', 'main.js'));
@@ -139,7 +143,11 @@ const geminiOK = (text) => () => ({
       },
       getMarkdownFiles: () => [...files.values()].map((x) => x.f).filter((f) => f.extension === 'md'),
     },
-    metadataCache: { getFileCache: (f) => ({ frontmatter: (files.get(f.path) || {}).fm }) },
+    metadataCache: {
+      getFileCache: (f) => ({ frontmatter: (files.get(f.path) || {}).fm }),
+      resolvedLinks: {},
+      getFirstLinkpathDest: () => null,
+    },
     fileManager: {
       renameFile: async (f, newPath) => {
         if (files.has(newPath)) throw new Error('Destination file already exists!');
@@ -149,7 +157,7 @@ const geminiOK = (text) => () => ({
         files.set(newPath, rec);
       },
     },
-    workspace: { getActiveFile: () => null, on: () => ({}), onLayoutReady: (cb) => cb() },
+    workspace: { getActiveFile: () => null, on: () => ({}), onLayoutReady: (cb) => cb(), getLeavesOfType: () => [] },
     _ls: {},
     loadLocalStorage(k) { return this._ls[k] ?? null; },
     saveLocalStorage(k, v) { if (v == null) delete this._ls[k]; else this._ls[k] = v; },

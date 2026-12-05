@@ -32,3 +32,15 @@
   border-top: none;
   padding-bottom: 0;
 }
+
+/* 添付ファイルの説明 */
+.ja-auto-title-attach-note {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  margin-bottom: var(--size-4-2);
+}
+
+.ja-auto-title-attach-warning {
+  margin-top: var(--size-4-1);
+  color: var(--text-warning);
+}

@@ -7,7 +7,20 @@
  */
 
 const obsidian = require('obsidian');
-const { Plugin, PluginSettingTab, Setting, Notice, TFile, Modal, SuggestModal, requestUrl, normalizePath } = obsidian;
+const {
+  Plugin,
+  PluginSettingTab,
+  Setting,
+  Notice,
+  TFile,
+  Modal,
+  SuggestModal,
+  MarkdownView,
+  Platform,
+  requestUrl,
+  normalizePath,
+  arrayBufferToBase64,
+} = obsidian;
 const SecretComponent = obsidian.SecretComponent; // Obsidian 1.11.1+ のみ存在
 
 const PROVIDERS = {
@@ -32,12 +45,19 @@ const DEFAULT_SETTINGS = {
   placeholders: '無題のファイル\nUntitled',
   excludedFolders: '',
   extraInstruction: '',
+  // 添付ファイル（画像・PDF など）
+  attachMode: 'off', // 'off' | 'meaningless' | 'all'
+  attachPatterns: null, // null = 既定のパターン（DEFAULT_ATTACH_PATTERNS）
+  attachRandomNames: true,
+  attachFallback: true,
+  attachMaxMB: 15,
 };
 
 const MAX_INPUT_CHARS = 8000;
 const MAX_TITLE_BYTES = 180; // ファイル名上限 255 バイトに対し、連番や .md の余裕を残す
 const MAX_LENGTH_LIMIT = 60;
 const ERROR_PAUSE_MS = 60 * 1000;
+const LOCAL_INPUT_WINDOW_MS = 30 * 1000;
 const BATCH_INTERVAL_MS = 4000;
 const LOCAL_MUTE_KEY = 'ja-auto-title-mute-missing-key';
 const DEVICE_NOTE =
@@ -53,10 +73,12 @@ const SAMPLE_NOTE =
 /* ---------- エラー ---------- */
 
 class TitleError extends Error {
-  /** fatal: キー不正・上限など、続けても無駄なエラー */
-  constructor(message, fatal) {
+  /** fatal: キー不正・上限など、続けても無駄なエラー / status: HTTP ステータス（あれば） */
+  constructor(message, fatal, status) {
     super(message);
     this.fatal = !!fatal;
+    this.status = status || 0;
+    this.contentError = false;
   }
 }
 
@@ -198,17 +220,67 @@ function readJson(res) {
   }
 }
 
-function errorMessageOf(res) {
+function errorInfoOf(res) {
   const data = readJson(res);
-  return (data && data.error && (data.error.message || data.error.type)) || '';
+  const err = data && data.error;
+  return {
+    message: (err && (err.message || err.type)) || '',
+    apiStatus: (err && (err.status || err.type)) || '',
+  };
+}
+
+function errorMessageOf(res) {
+  return errorInfoOf(res).message;
+}
+
+/**
+ * 送ったファイルの中身・形式が原因の 400 か。
+ * 残高不足・地域制限・課金・キー・モデルの問題は含めない（そこで「読めない」扱いにすると、日時名に変えてしまうため）。
+ */
+function isContentError(provider, status, apiStatus, message) {
+  if (status !== 400) return false;
+  const m = String(message || '');
+  if (/credit|balance|billing|quota|location|country|region|precondition|api[ _-]?key|permission|model|account|organization/i.test(m)) return false;
+  if (provider === 'Gemini' && apiStatus && apiStatus !== 'INVALID_ARGUMENT') return false;
+  return /unable to process|could not process|unsupported|not supported|invalid (image|mime|file|document|pdf)|mime|image|pdf|document|audio|video|media|payload|too large|exceeds|too long|pages|corrupt|decode/i.test(m);
 }
 
 function httpError(provider, res) {
-  const msg = errorMessageOf(res);
-  if (res.status === 401 || res.status === 403) return new TitleError(`${provider}: APIキーが無効か、権限がありません。${msg}`, true);
-  if (res.status === 404) return new TitleError(`${provider}: モデル名が見つかりません。設定のモデル名を確認してください。${msg}`, true);
-  if (res.status === 429) return new TitleError(`${provider}: 利用上限（無料枠など）に達しました。しばらく待ってください。${msg}`, true);
-  return new TitleError(`${provider}: エラー ${res.status} ${msg}`.trim(), res.status === 400);
+  const { message: msg, apiStatus } = errorInfoOf(res);
+  const st = res.status;
+  let e;
+  if (st === 401 || st === 403) e = new TitleError(`${provider}: APIキーが無効か、権限がありません。${msg}`, true, st);
+  else if (st === 404) e = new TitleError(`${provider}: モデル名が見つかりません。設定のモデル名を確認してください。${msg}`, true, st);
+  else if (st === 429) e = new TitleError(`${provider}: 利用上限（無料枠など）に達しました。しばらく待ってください。${msg}`, true, st);
+  else e = new TitleError(`${provider}: エラー ${st} ${msg}`.trim(), st === 400, st);
+  e.contentError = isContentError(provider, st, apiStatus, msg);
+  return e;
+}
+
+/*
+ * AI に渡す中身は、文字列か「部品」の配列で表す。
+ *   { kind: 'text', text }
+ *   { kind: 'image', mime, data }     … data は base64
+ *   { kind: 'pdf', data }
+ *   { kind: 'media', mime, data }     … 音声・動画（Gemini のみ）
+ */
+function toGeminiParts(user) {
+  if (typeof user === 'string') return [{ text: user }];
+  return user.map((p) => {
+    if (p.kind === 'text') return { text: p.text };
+    const mime = p.kind === 'pdf' ? 'application/pdf' : p.mime;
+    return { inlineData: { mimeType: mime, data: p.data } };
+  });
+}
+
+function toClaudeContent(user) {
+  if (typeof user === 'string') return user;
+  return user.map((p) => {
+    if (p.kind === 'text') return { type: 'text', text: p.text };
+    if (p.kind === 'image') return { type: 'image', source: { type: 'base64', media_type: p.mime, data: p.data } };
+    if (p.kind === 'pdf') return { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: p.data } };
+    throw new TitleError('Claude はこの種類のファイルを読めません');
+  });
 }
 
 async function callGemini(apiKey, model, system, user) {
@@ -220,7 +292,7 @@ async function callGemini(apiKey, model, system, user) {
     headers: { 'x-goog-api-key': apiKey },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: system }] },
-      contents: [{ role: 'user', parts: [{ text: user }] }],
+      contents: [{ role: 'user', parts: toGeminiParts(user) }],
       generationConfig: { maxOutputTokens: 2048 },
     }),
     throw: false,
@@ -262,7 +334,7 @@ async function callClaude(apiKey, model, system, user) {
       model: String(model).trim(),
       max_tokens: 1024,
       system,
-      messages: [{ role: 'user', content: user }],
+      messages: [{ role: 'user', content: toClaudeContent(user) }],
     };
     // タイトル付けに思考は不要。思考を止められないモデルでは 400 になるので、その時は外して再送する
     if (disableThinking) body.thinking = { type: 'disabled' };
@@ -289,6 +361,428 @@ async function callClaude(apiKey, model, system, user) {
   return text;
 }
 
+/* ---------- 添付ファイル（画像・PDF など） ---------- */
+
+const NOTE_EXTENSIONS = new Set(['md', 'canvas', 'base']);
+
+const ATTACH_KINDS = {
+  image: { label: '画像', exts: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'heic', 'heif', 'avif', 'tif', 'tiff'] },
+  pdf: { label: 'PDF', exts: ['pdf'] },
+  audio: { label: '音声', exts: ['mp3', 'm4a', 'wav', 'ogg', 'oga', 'flac', 'aac', 'opus', '3gp'] },
+  video: { label: '動画', exts: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi'] },
+  word: { label: '文書', exts: ['docx'] },
+  slides: { label: 'スライド', exts: ['pptx'] },
+  sheet: { label: '表', exts: ['xlsx'] },
+  text: { label: 'テキスト', exts: ['txt', 'csv', 'tsv', 'json', 'xml', 'html', 'htm', 'log', 'yaml', 'yml', 'svg', 'rtf', 'ics', 'vcf'] },
+};
+
+// 自動・まとめて実行・「読めないときの日時名」の対象にする種類（スクリプトや設定ファイルなどは対象外）
+const AUTO_KINDS = new Set(['image', 'pdf', 'audio', 'video', 'word', 'slides', 'sheet']);
+
+const MIME_BY_EXT = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp',
+  heic: 'image/heic', heif: 'image/heif', avif: 'image/avif', tif: 'image/tiff', tiff: 'image/tiff',
+  mp3: 'audio/mp3', m4a: 'audio/mp4', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg', flac: 'audio/flac',
+  aac: 'audio/aac', opus: 'audio/ogg', '3gp': 'audio/3gpp',
+  mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', m4v: 'video/mp4', avi: 'video/x-msvideo',
+};
+
+const MAX_IMAGE_EDGE = 1568;
+const MB = 1024 * 1024;
+// 送る前のファイルの大きさの上限（base64 で約1.37倍になる）。端末・AI ごとの安全な上限
+const GEMINI_INLINE_MAX = 14 * MB;
+const CLAUDE_PDF_MAX = 20 * MB;
+const MOBILE_FILE_MAX = 10 * MB;
+const MOBILE_IMAGE_MAX = 20 * MB;
+const DESKTOP_IMAGE_MAX = 50 * MB;
+const OFFICE_UNZIP_MAX = 20 * MB;
+const PASTE_WINDOW_MS = 10 * 1000;
+const MOBILE_INPUT_WINDOW_MS = 15 * 1000;
+const AUTO_MIN_INTERVAL_MS = 1500;
+
+// * は「数字・空白・記号（_ - . : , ( ) など）」だけに当たる。言葉が入った名前（IMG_唐津城 など）は対象外
+const DEFAULT_ATTACH_PATTERNS = [
+  'Pasted image *',
+  '貼り付けた画像*',
+  'image*',
+  'IMG*',
+  'IMG-*-WA*',
+  'DSC*',
+  'DSCN*',
+  'DSCF*',
+  'PXL_*',
+  'photo*',
+  'スクリーンショット*',
+  'Screenshot*',
+  'Screenshot * at *',
+  'Screen Shot * at *',
+  'Screen Recording * at *',
+  '画面収録*',
+  '名称未設定*',
+  'Untitled*',
+  '無題*',
+  'download*',
+  'ダウンロード*',
+  'file*',
+  'scan*',
+  'スキャン*',
+  'document*',
+  'Recording*',
+  '新規録音*',
+  '録音*',
+  'Voice*',
+  'video*',
+  'VID*',
+  'MOV*',
+  'audio*',
+].join('\n');
+
+function attachmentKind(ext) {
+  const e = String(ext || '').toLowerCase();
+  for (const [kind, def] of Object.entries(ATTACH_KINDS)) if (def.exts.includes(e)) return kind;
+  return 'other';
+}
+
+function kindLabel(kind) {
+  return (ATTACH_KINDS[kind] && ATTACH_KINDS[kind].label) || 'ファイル';
+}
+
+const GLOB_STAR = '[0-9\\s_\\-.:,()（）\\[\\]・]*';
+
+/** 「Pasted image *」のような名前パターンを正規表現にする（* は数字・空白・記号だけ。大文字小文字は区別しない） */
+function globToRegExp(glob) {
+  const body = String(glob)
+    .split('*')
+    .map((part) => escapeRegExp(part))
+    .join(GLOB_STAR);
+  return new RegExp('^' + body + '$', 'i');
+}
+
+/** 中身の分からない名前か（パターン一致、または英数字・日時だけの機械的な名前） */
+function isMeaninglessName(basename, patterns, includeRandom) {
+  if (patterns.some((p) => globToRegExp(p).test(basename))) return true;
+  if (includeRandom) {
+    const b = basename.trim();
+    // UUID・16進・数字・日時だけの名前（例: 3f2a9c1e-5b7d…, 20261203_120233, 1701234567890）
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b)) return true;
+    if (/^[0-9a-f]{12,}$/i.test(b) && /\d/.test(b) && /[a-f]/i.test(b)) return true;
+    if (/^[0-9_\-\s.:]{6,}$/.test(b)) return true;
+  }
+  return false;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+/** 読めないファイル用の名前（例: 画像_2026-12-03_120233） */
+function fallbackTitle(kind, time) {
+  const d = new Date(Number.isFinite(time) && time > 0 ? time : Date.now());
+  const date = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const clock = `${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+  return `${kindLabel(kind)}_${date}_${clock}`;
+}
+
+function buildAttachmentPrompt(maxLength, extra) {
+  let p =
+    'あなたはファイル整理の担当者です。渡されたファイル（画像・PDF・文書・音声など）の中身を見て、そのファイルのファイル名にする日本語のタイトルを1つだけ考えてください。\n' +
+    '条件:\n' +
+    '- 何が写っているか・何の書類か・何について話しているかが一目でわかる、具体的で短い名詞句にする（例:「唐津城と桜の遠景」「2026年度 給与支払報告書の記入例」「LINE公式アカウントの配信設定画面」）\n' +
+    '- 画像の中の文字や、書類のタイトル・日付・相手先が分かれば、名前に活かす\n' +
+    `- ${maxLength}文字以内\n` +
+    '- ファイルの中身が英語など他の言語でも、タイトルは日本語にする（固有名詞・製品名はそのままでよい）\n' +
+    '- 出力はタイトルの文字列だけ。説明、前置き、かぎ括弧、引用符、拡張子は付けない\n' +
+    '- 中身が読み取れない、真っ白、壊れている、意味のある名前を付けられない場合は、UNREADABLE とだけ出力する';
+  if (extra && extra.trim()) p += '\n追加の指示:\n' + extra.trim();
+  return p;
+}
+
+const REFUSAL = /申し訳|できません|わかりません|分かりません|読み取れ|判読|確認できない|不明|I can'?t|I cannot|I'?m unable|unable to|sorry/i;
+
+/** AI の返事が「読めない」の意味か（UNREADABLE の飾り付きや、断りの文も含む） */
+function isUnreadableAnswer(raw, title) {
+  const r = String(raw || '');
+  if (/UNREADABLE/i.test(r) || /UNREADABLE/i.test(String(title || ''))) return true;
+  return REFUSAL.test(r);
+}
+
+/* --- ZIP（docx / pptx / xlsx）から文字だけ取り出す --- */
+
+/** deflate を展開する。maxBytes を超えたら途中でやめる（圧縮爆弾対策） */
+async function inflateRaw(bytes, maxBytes) {
+  if (typeof DecompressionStream !== 'function') throw new Error('この環境では展開できません');
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch (e) {
+        /* 無視 */
+      }
+      throw new Error('展開後のサイズが大きすぎます');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const c of chunks) {
+    out.set(c, o);
+    o += c.byteLength;
+  }
+  return out;
+}
+
+/** ZIP の中から、wanted(name) が true のファイルだけ取り出す。{ name: Uint8Array } を返す */
+async function readZipEntries(buf, wanted, maxTotalBytes) {
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let eocd = -1;
+  for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('ZIP形式ではありません');
+  const count = dv.getUint16(eocd + 10, true);
+  if (count > 5000) throw new Error('ファイル数が多すぎます');
+  let p = dv.getUint32(eocd + 16, true);
+  const dec = new TextDecoder('utf-8');
+  const out = {};
+  let used = 0;
+  for (let n = 0; n < count && p + 46 <= u8.length; n++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    const method = dv.getUint16(p + 10, true);
+    const csize = dv.getUint32(p + 20, true);
+    const nameLen = dv.getUint16(p + 28, true);
+    const extraLen = dv.getUint16(p + 30, true);
+    const commentLen = dv.getUint16(p + 32, true);
+    const local = dv.getUint32(p + 42, true);
+    const name = dec.decode(u8.subarray(p + 46, p + 46 + nameLen));
+    p += 46 + nameLen + extraLen + commentLen;
+    if (!wanted(name)) continue;
+    if (local + 30 > u8.length || dv.getUint32(local, true) !== 0x04034b50) continue;
+    const start = local + 30 + dv.getUint16(local + 26, true) + dv.getUint16(local + 28, true);
+    const data = u8.subarray(start, Math.min(u8.length, start + csize));
+    const room = maxTotalBytes - used;
+    if (room <= 0) break;
+    let entry = null;
+    if (method === 0) entry = data.subarray(0, room);
+    else if (method === 8) entry = await inflateRaw(data, room);
+    if (entry) {
+      out[name] = entry;
+      used += entry.byteLength;
+    }
+  }
+  return out;
+}
+
+function decodeXmlEntities(s) {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&amp;/g, '&');
+}
+
+function xmlToText(xml, paragraphTag) {
+  return decodeXmlEntities(
+    xml
+      .replace(new RegExp(`</${paragraphTag}>`, 'g'), '\n')
+      .replace(/<[^>]+>/g, '')
+  )
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/** docx / pptx / xlsx から本文の文字を取り出す（読めなければ空文字） */
+async function extractOfficeText(buf, kind) {
+  const dec = new TextDecoder('utf-8');
+  if (kind === 'word') {
+    const e = await readZipEntries(buf, (n) => n === 'word/document.xml', OFFICE_UNZIP_MAX);
+    return e['word/document.xml'] ? xmlToText(dec.decode(e['word/document.xml']), 'w:p') : '';
+  }
+  if (kind === 'slides') {
+    const e = await readZipEntries(buf, (n) => /^ppt\/slides\/slide\d+\.xml$/.test(n), OFFICE_UNZIP_MAX);
+    const names = Object.keys(e).sort((a, b) => Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0]));
+    return names.map((n, i) => `[${i + 1}枚目] ` + xmlToText(dec.decode(e[n]), 'a:p')).join('\n');
+  }
+  if (kind === 'sheet') {
+    const e = await readZipEntries(buf, (n) => n === 'xl/workbook.xml' || n === 'xl/sharedStrings.xml', OFFICE_UNZIP_MAX);
+    const sheets = e['xl/workbook.xml']
+      ? Array.from(dec.decode(e['xl/workbook.xml']).matchAll(/<sheet\b[^>]*\bname="([^"]*)"/g)).map((m) => decodeXmlEntities(m[1]))
+      : [];
+    const strings = e['xl/sharedStrings.xml'] ? xmlToText(dec.decode(e['xl/sharedStrings.xml']), 'si') : '';
+    return (sheets.length ? `シート名: ${sheets.join(', ')}\n` : '') + strings;
+  }
+  return '';
+}
+
+/**
+ * 画像を縮小して JPEG の base64 にする（パソコン・スマホのブラウザ機能を使う。使えなければ null）。
+ * 縮小した画像だけを送り、元の画像（撮影場所などの情報を含むことがある）は送らない。
+ */
+async function imageToJpegBase64(buf, mime, isMobile) {
+  if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') return null;
+  const blob = new Blob([buf], { type: mime });
+  let bmp = null;
+  try {
+    // 読み込みながら縮小する（大きな写真でもメモリを使いすぎない）
+    bmp = await createImageBitmap(blob, { resizeWidth: MAX_IMAGE_EDGE, resizeQuality: 'medium' });
+  } catch (e) {
+    bmp = null;
+  }
+  if (!bmp && !isMobile) {
+    try {
+      bmp = await createImageBitmap(blob);
+    } catch (e) {
+      return null;
+    }
+  }
+  if (!bmp) return null;
+  try {
+    const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(bmp.width, bmp.height));
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#ffffff'; // 透明部分は白にする
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bmp, 0, 0, w, h);
+    const out = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
+    if (!out) return null;
+    return arrayBufferToBase64(await out.arrayBuffer());
+  } finally {
+    if (typeof bmp.close === 'function') bmp.close();
+  }
+}
+
+/* --- リンクの書き換え（Obsidian の自動更新が効かなかったときの予備） --- */
+
+/** コード（``` で囲んだ部分・`コード`）の範囲。ここに書かれたリンク風の文字は触らない */
+function codeRanges(text) {
+  const ranges = [];
+  const fence = /^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\1[ \t]*$|(?![\s\S]))/gm;
+  let m;
+  while ((m = fence.exec(text))) ranges.push([m.index, m.index + m[0].length]);
+  const inline = /(`+)(?!`)[\s\S]*?[^`]\1(?!`)/g;
+  while ((m = inline.exec(text))) {
+    const s = m.index;
+    if (!ranges.some(([a, b]) => s >= a && s < b)) ranges.push([s, s + m[0].length]);
+  }
+  return ranges;
+}
+
+function safeDecode(s) {
+  try {
+    return decodeURI(s);
+  } catch (e) {
+    return s;
+  }
+}
+
+/**
+ * 本文のリンクを探す（コードの中は除く）。
+ * 戻り値: [{ target: 書かれたままの行き先, from, to: 行き先の位置, kind: 'wiki'|'md', encoded }]
+ */
+function findLinks(text) {
+  const code = codeRanges(text);
+  const inCode = (i) => code.some(([a, b]) => i >= a && i < b);
+  const out = [];
+  const wiki = /!?\[\[([^\]\n]+?)\]\]/g;
+  let m;
+  while ((m = wiki.exec(text))) {
+    if (inCode(m.index)) continue;
+    const inner = m[1];
+    const cut = inner.search(/[|#]/);
+    const target = cut >= 0 ? inner.slice(0, cut) : inner;
+    const from = m.index + m[0].indexOf('[[') + 2;
+    out.push({ kind: 'wiki', target, from, to: from + target.length, encoded: false });
+  }
+  const md = /!?\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^)\s\n]+)(?:\s+"[^"\n]*"|\s+'[^'\n]*')?\s*\)/g;
+  while ((m = md.exec(text))) {
+    if (inCode(m.index)) continue;
+    let raw = m[1];
+    let offset = m.index + m[0].indexOf(raw, m[0].indexOf(']('));
+    if (raw.startsWith('<')) {
+      raw = raw.slice(1, -1);
+      offset += 1;
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) continue; // https:// などの外部リンク
+    const hash = raw.indexOf('#');
+    const target = hash >= 0 ? raw.slice(0, hash) : raw;
+    out.push({ kind: 'md', target, from: offset, to: offset + target.length, encoded: safeDecode(target) !== target });
+  }
+  return out;
+}
+
+/** 旧ファイル名で終わる行き先を、新しい名前に置き換えた文字列（置き換えられなければ null） */
+function retarget(link, oldName, newName) {
+  const decoded = link.kind === 'md' ? safeDecode(link.target) : link.target;
+  if (!decoded.toLowerCase().endsWith(oldName.toLowerCase())) return null;
+  const before = decoded.slice(0, decoded.length - oldName.length);
+  if (before && !before.endsWith('/')) return null;
+  const next = before + newName;
+  return link.encoded ? encodeURI(next) : next;
+}
+
+/**
+ * 本文の中で、allowed（書き換えてよい行き先の集合。なければ旧パス・旧名に一致するもの）のリンクを新しい名前に置き換える変更の一覧。
+ * 戻り値: [{ from, to, text }]（後ろから順）
+ */
+function linkChanges(text, oldPath, oldName, newName, allowed) {
+  const changes = [];
+  for (const link of findLinks(text)) {
+    let ok;
+    if (allowed) ok = allowed.has(link.target);
+    else {
+      const d = link.kind === 'md' ? safeDecode(link.target) : link.target;
+      ok = d === oldPath || d === oldName || d.endsWith('/' + oldName);
+    }
+    if (!ok) continue;
+    const next = retarget(link, oldName, newName);
+    if (next !== null && next !== link.target) changes.push({ from: link.from, to: link.to, text: next });
+  }
+  return changes.sort((a, b) => b.from - a.from);
+}
+
+function applyChanges(text, changes) {
+  let out = text;
+  for (const c of changes) out = out.slice(0, c.from) + c.text + out.slice(c.to);
+  return out;
+}
+
+/** テスト・簡易用：旧パス・旧名へのリンクを新しい名前に置き換えた本文 */
+function rewriteLinks(text, oldPath, oldName, newPath, newName) {
+  return applyChanges(text, linkChanges(text, oldPath, oldName, newName, null));
+}
+
+function linkVariants(path, name) {
+  const v = new Set([path, name]);
+  for (const x of [path, name]) {
+    v.add(encodeURI(x));
+    v.add(x.replace(/ /g, '%20'));
+  }
+  return [...v].filter(Boolean);
+}
+
+function textMentionsFile(text, file) {
+  if (!text) return false;
+  return linkVariants(file.path, file.name).some((v) => text.includes(v));
+}
+
 /* ---------- プラグイン本体 ---------- */
 
 class JaAutoTitlePlugin extends Plugin {
@@ -302,16 +796,17 @@ class JaAutoTitlePlugin extends Plugin {
     this.pausedUntil = 0;
     this.batchRunning = false;
     this.lastRename = null; // { file, oldPath, newPath }
+    this.watchingCreate = new Set(); // 貼り付け直後で、ノートに入るのを待っているファイル
 
     await this.migratePlainKeys();
     this.addSettingTab(new JaAutoTitleSettingTab(this.app, this));
 
     this.addCommand({
       id: 'title-current-note',
-      name: 'このノートにタイトルを付ける',
+      name: 'このノート（ファイル）に名前を付ける',
       checkCallback: (checking) => {
         const file = this.app.workspace.getActiveFile();
-        if (!file || file.extension !== 'md') return false;
+        if (!file || !this.isNamable(file)) return false;
         if (!checking) this.processFile(file, { manual: true });
         return true;
       },
@@ -320,21 +815,27 @@ class JaAutoTitlePlugin extends Plugin {
     this.addCommand({
       id: 'title-all-untitled',
       name: '無題のノートをまとめて名前付けする',
-      callback: () => this.confirmBatch(),
+      callback: () => this.confirmBatch('notes'),
+    });
+
+    this.addCommand({
+      id: 'title-all-attachments',
+      name: '中身の分からない名前の添付ファイルをまとめて名前付けする',
+      callback: () => this.confirmBatch('attachments'),
     });
 
     this.addCommand({
       id: 'undo-last-title',
-      name: '直前のタイトル付けを元に戻す',
+      name: '直前の名前付けを元に戻す',
       callback: () => this.undoLast(),
     });
 
     this.registerEvent(
       this.app.workspace.on('file-menu', (menu, file) => {
-        if (!(file instanceof TFile) || file.extension !== 'md') return;
+        if (!(file instanceof TFile) || !this.isNamable(file)) return;
         menu.addItem((item) =>
           item
-            .setTitle('AIでタイトルを付ける')
+            .setTitle(file.extension === 'md' ? 'AIでタイトルを付ける' : 'AIでファイル名を付ける')
             .setIcon('sparkles')
             .onClick(() => this.processFile(file, { manual: true }))
         );
@@ -355,12 +856,45 @@ class JaAutoTitlePlugin extends Plugin {
       })
     );
 
-    // この端末にAPIキーが無ければ、起動時に一度だけ知らせる（キーは端末ごとに必要なため）
+    // この端末でファイルを貼り付けた・ドロップした記録。同期で届いたファイルと見分けるのに使う
+    this.recentPaste = null; // { time, file }
+    const onPasteLike = (dataTransfer, info) => {
+      const files = dataTransfer && dataTransfer.files;
+      if (files && files.length > 0 && info && info.file) this.recentPaste = { time: Date.now(), file: info.file };
+    };
+    this.registerEvent(this.app.workspace.on('editor-paste', (evt, editor, info) => onPasteLike(evt && evt.clipboardData, info)));
+    this.registerEvent(this.app.workspace.on('editor-drop', (evt, editor, info) => onPasteLike(evt && evt.dataTransfer, info)));
+    // スマホでは「ファイルを添付」ボタンなど貼り付け以外の方法も多いので、直前の操作（タップ・入力）も手がかりにする
+    this.lastMobileInput = null; // { time, file }
+    if (Platform && Platform.isMobile) {
+      const mark = () => {
+        const file = this.app.workspace.getActiveFile();
+        if (file && file.extension === 'md') this.lastMobileInput = { time: Date.now(), file };
+      };
+      for (const type of ['pointerdown', 'touchstart', 'keydown']) {
+        this.registerDomEvent(document, type, mark, { capture: true, passive: true });
+      }
+    }
+
     this.app.workspace.onLayoutReady(() => {
-      if (this.settings.autoTitle && !this.hasKeyOnThisDevice() && !this.isReminderMuted()) {
+      // この端末にAPIキーが無ければ、起動時に一度だけ知らせる（キーは端末ごとに必要なため）
+      if ((this.settings.autoTitle || this.settings.attachMode !== 'off') && !this.hasKeyOnThisDevice() && !this.isReminderMuted()) {
         this.warnMissingKey();
       }
+      // 起動時の読み込みで大量に来る create は無視し、準備ができてから監視を始める
+      this.registerEvent(this.app.vault.on('create', (file) => this.onFileCreated(file)));
     });
+  }
+
+  /** 名前を付けられるファイルか（ノート、または添付ファイル） */
+  isNamable(file) {
+    if (!(file instanceof TFile)) return false;
+    if (file.extension === 'md') return true;
+    return !NOTE_EXTENSIONS.has(file.extension.toLowerCase());
+  }
+
+  isAttachment(file) {
+    return file instanceof TFile && !NOTE_EXTENSIONS.has(String(file.extension).toLowerCase());
   }
 
   /* --- この端末の設定状態 --- */
@@ -401,6 +935,8 @@ class JaAutoTitlePlugin extends Plugin {
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    if (typeof this.settings.attachPatterns !== 'string') this.settings.attachPatterns = DEFAULT_ATTACH_PATTERNS;
+    if (!['off', 'meaningless', 'all'].includes(this.settings.attachMode)) this.settings.attachMode = 'off';
   }
 
   async saveSettings() {
@@ -491,18 +1027,10 @@ class JaAutoTitlePlugin extends Plugin {
 
   async generateTitle(body) {
     const s = this.settings;
-    const provider = s.provider === 'claude' ? 'claude' : 'gemini';
-    const apiKey = this.getApiKey(provider);
-    if (!apiKey) {
-      throw new TitleError('この端末ではAPIキーが未設定です。APIキーは端末ごとに必要です（設定 → Japanese Auto Title）', true);
-    }
-    const maxLength = Math.min(MAX_LENGTH_LIMIT, Math.max(5, Number(s.maxLength) || DEFAULT_SETTINGS.maxLength));
+    const maxLength = this.maxTitleLength();
     const system = buildSystemPrompt(maxLength, s.extraInstruction);
     const user = '次のメモにタイトルを付けてください。\n\n<memo>\n' + body + '\n</memo>';
-    const raw =
-      provider === 'claude'
-        ? await callClaude(apiKey, s.claudeModel || PROVIDERS.claude.defaultModel, system, user)
-        : await callGemini(apiKey, s.geminiModel || PROVIDERS.gemini.defaultModel, system, user);
+    const raw = await this.callAI(system, user);
     const title = sanitizeTitle(raw, maxLength);
     if (!title || isPlaceholderName(title, parseLines(s.placeholders))) {
       throw new TitleError('使えるタイトルが得られませんでした');
@@ -510,13 +1038,33 @@ class JaAutoTitlePlugin extends Plugin {
     return title;
   }
 
+  maxTitleLength() {
+    return Math.min(MAX_LENGTH_LIMIT, Math.max(5, Number(this.settings.maxLength) || DEFAULT_SETTINGS.maxLength));
+  }
+
+  /** 選んでいる AI に送って、返答の文字列を受け取る */
+  async callAI(system, user) {
+    const s = this.settings;
+    this.aiCalls = (this.aiCalls || 0) + 1;
+    this.lastAICallAt = Date.now();
+    const provider = this.currentProvider();
+    const apiKey = this.getApiKey(provider);
+    if (!apiKey) {
+      throw new TitleError('この端末ではAPIキーが未設定です。APIキーは端末ごとに必要です（設定 → Japanese Auto Title）', true);
+    }
+    return provider === 'claude'
+      ? callClaude(apiKey, s.claudeModel || PROVIDERS.claude.defaultModel, system, user)
+      : callGemini(apiKey, s.geminiModel || PROVIDERS.gemini.defaultModel, system, user);
+  }
+
   /** 同じフォルダで空いているファイル名を探す（大文字小文字の違いも同じ名前とみなす） */
-  findFreePath(file, title) {
+  findFreePath(file, title, ext) {
+    const e = ext || 'md';
     const folder = file.parent ? file.parent.path : '';
     const siblings = (file.parent && file.parent.children) || [];
     const taken = new Set(siblings.filter((f) => f !== file).map((f) => f.name.toLowerCase()));
     for (let i = 1; i < 100; i++) {
-      const name = i === 1 ? `${title}.md` : `${title} ${i}.md`;
+      const name = i === 1 ? `${title}.${e}` : `${title} ${i}.${e}`;
       const path = joinPath(folder, name);
       const existing = this.app.vault.getAbstractFileByPath(path);
       if ((!existing || existing === file) && !taken.has(name.toLowerCase())) return path;
@@ -524,20 +1072,110 @@ class JaAutoTitlePlugin extends Plugin {
     return null;
   }
 
+  /** ノートの今の本文（開いているエディタがあればその内容） */
+  async currentText(src) {
+    const view = this.openViewOf(src);
+    if (view) return view.editor.getValue();
+    return this.app.vault.cachedRead(src);
+  }
+
+  openViewOf(src) {
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      const v = leaf.view;
+      if (v && v.file === src && v.editor) return v;
+    }
+    return null;
+  }
+
   /**
-   * 1件処理する。結果: 'renamed' | 'skipped' | 'short' | 'error'
+   * 名前を変え、そのファイルを指していたリンクが古いままになっていないか確かめて直す。
+   * （Obsidian の「内部リンクを自動で更新」がオフでも、貼り付けた画像のリンクが切れないように）
+   * 名前を変える前に「このファイルを指しているリンク」だけを調べ、変えたあとにそれだけを書き換える。
+   */
+  async renameSafely(file, newPath, extraSource) {
+    const oldPath = file.path;
+    const oldName = file.name;
+    const plans = []; // { src, targets:Set }
+    if (file.extension !== 'md' || extraSource) {
+      const candidates = new Set();
+      const resolved = this.app.metadataCache.resolvedLinks || {};
+      for (const [src, dests] of Object.entries(resolved)) if (dests && dests[oldPath]) candidates.add(src);
+      if (extraSource) candidates.add(extraSource.path);
+      for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+        const v = leaf.view;
+        if (v && v.file && v.editor && textMentionsFile(v.editor.getValue(), file)) candidates.add(v.file.path);
+      }
+      candidates.delete(oldPath);
+      for (const srcPath of candidates) {
+        const src = this.app.vault.getAbstractFileByPath(srcPath);
+        if (!(src instanceof TFile) || src.extension !== 'md') continue;
+        const text = await this.currentText(src);
+        const targets = new Set();
+        for (const link of findLinks(text)) {
+          const linkpath = link.kind === 'md' ? safeDecode(link.target) : link.target;
+          if (!linkpath) continue;
+          const dest = this.app.metadataCache.getFirstLinkpathDest(linkpath, src.path);
+          if (dest === file) targets.add(link.target);
+        }
+        if (targets.size) plans.push({ src, targets });
+      }
+    }
+
+    await this.app.fileManager.renameFile(file, newPath);
+
+    for (const { src, targets } of plans) {
+      if (!this.fileExists(src)) continue;
+      try {
+        await this.rewriteLinksIn(src, oldPath, oldName, file.name, targets);
+      } catch (e) {
+        console.error('[ja-auto-title] リンクの更新に失敗', e && e.message);
+      }
+    }
+  }
+
+  async rewriteLinksIn(src, oldPath, oldName, newName, targets) {
+    const view = this.openViewOf(src);
+    if (view) {
+      // 開いているエディタでは、リンクの部分だけを書き換える（カーソルや折りたたみを動かさない）
+      const editor = view.editor;
+      const changes = linkChanges(editor.getValue(), oldPath, oldName, newName, targets);
+      if (!changes.length) return;
+      editor.transaction({
+        changes: changes.map((c) => ({ from: editor.offsetToPos(c.from), to: editor.offsetToPos(c.to), text: c.text })),
+      });
+      return;
+    }
+    await this.app.vault.process(src, (text) => applyChanges(text, linkChanges(text, oldPath, oldName, newName, targets)));
+  }
+
+  /**
+   * 1件処理する。結果: 'renamed' | 'fallback' | 'skipped' | 'short' | 'unreadable' | 'error'
    * すべて1本の列に並べ、同時に複数の通信をしない。
    */
   processFile(file, opts) {
     if (this.queued.has(file)) return Promise.resolve('skipped');
     this.queued.add(file);
-    const run = () => this.processNow(file, opts).finally(() => this.queued.delete(file));
+    const work = () => (file.extension === 'md' ? this.processNoteNow(file, opts) : this.processAttachmentNow(file, opts));
+    const run = () => work().finally(() => this.queued.delete(file));
     const p = this.chain.then(run, run);
     this.chain = p.catch(() => {});
     return p;
   }
 
-  async processNow(file, { manual, quietErrors }) {
+  handleError(e, manual, quietErrors) {
+    const msg = (e && e.message) || String(e);
+    console.error('[ja-auto-title]', msg);
+    if (!manual) {
+      this.pausedUntil = Date.now() + ERROR_PAUSE_MS;
+      new Notice(`Auto Title：${msg}\n（1分間、自動実行を止めます）`, 8000);
+    } else if (!quietErrors) {
+      new Notice(`Auto Title：${msg}`, 8000);
+    }
+    this.lastError = e;
+    return 'error';
+  }
+
+  async processNoteNow(file, { manual, quietErrors }) {
     if (this.unloaded || !this.fileExists(file)) return 'skipped';
     if (!manual) {
       if (Date.now() < this.pausedUntil) return 'skipped';
@@ -564,68 +1202,291 @@ class JaAutoTitlePlugin extends Plugin {
       if (!manual && !this.isEligible(file)) return 'skipped';
       if (title === file.basename) return 'skipped';
 
-      const newPath = this.findFreePath(file, title);
+      const newPath = this.findFreePath(file, title, 'md');
       if (!newPath) throw new TitleError('同じ名前のファイルが多すぎて名前を変更できません');
       const oldPath = file.path;
-      await this.app.fileManager.renameFile(file, newPath);
+      await this.renameSafely(file, newPath, null);
       this.lastRename = { file, oldPath, newPath: file.path };
       new Notice(`タイトルを付けました：${file.basename}`);
       return 'renamed';
     } catch (e) {
-      const msg = (e && e.message) || String(e);
-      console.error('[ja-auto-title]', msg);
-      if (!manual) {
-        this.pausedUntil = Date.now() + ERROR_PAUSE_MS;
-        new Notice(`Auto Title：${msg}\n（1分間、自動実行を止めます）`, 8000);
-      } else if (!quietErrors) {
-        new Notice(`Auto Title：${msg}`, 8000);
-      }
-      this.lastError = e;
-      return 'error';
+      return this.handleError(e, manual, quietErrors);
     }
   }
 
-  confirmBatch() {
+  /* --- 添付ファイル --- */
+
+  attachPatterns() {
+    return parseLines(this.settings.attachPatterns);
+  }
+
+  hasMeaninglessName(file) {
+    return isMeaninglessName(file.basename, this.attachPatterns(), this.settings.attachRandomNames);
+  }
+
+  /** 自動・まとめて実行で名前を付けてよい種類か（画像・PDF・音声・動画・Office） */
+  isAutoKind(file) {
+    return AUTO_KINDS.has(attachmentKind(file.extension));
+  }
+
+  /** 自動で名前を付けてよい添付ファイルか */
+  isAttachmentEligible(file) {
+    const mode = this.settings.attachMode;
+    if (mode !== 'meaningless' && mode !== 'all') return false;
+    if (!this.isAttachment(file) || !this.isAutoKind(file) || this.optedOut.has(file)) return false;
+    if (isExcludedPath(file.path, parseLines(this.settings.excludedFolders))) return false;
+    return mode === 'all' || this.hasMeaninglessName(file);
+  }
+
+  /** この端末で直前に貼り付け・ドロップ（スマホでは操作）したノート。なければ null */
+  recentLocalNote() {
+    const now = Date.now();
+    if (this.recentPaste && now - this.recentPaste.time <= PASTE_WINDOW_MS) return this.recentPaste.file;
+    if (this.lastMobileInput && now - this.lastMobileInput.time <= MOBILE_INPUT_WINDOW_MS) return this.lastMobileInput.file;
+    return null;
+  }
+
+  /** この端末で、いま開いているノートに貼り付けられたファイルなら、そのノートを返す */
+  findLocalSource(file) {
+    const note = this.recentLocalNote();
+    if (!note) return null;
+    const view = this.openViewOf(note);
+    if (!view) return null;
+    return textMentionsFile(view.editor.getValue(), file) ? note : null;
+  }
+
+  /** 新しいファイルができたとき：この端末でノートに貼り付けられたものだけ、名前を付ける */
+  onFileCreated(file) {
+    if (this.unloaded || !this.isAttachment(file) || !this.isAttachmentEligible(file)) return;
+    // 直前にこの端末で貼り付け・ドロップしていなければ（同期で届いたファイルなど）、何もしない
+    if (!this.recentLocalNote()) return;
+    if (this.watchingCreate.has(file)) return;
+    this.watchingCreate.add(file);
+    const delays = [500, 1000, 1500, 2500, 4000];
+    let i = 0;
+    const check = () => {
+      if (this.unloaded || !this.fileExists(file) || !this.recentLocalNote()) return this.watchingCreate.delete(file);
+      const source = this.findLocalSource(file);
+      if (source) {
+        this.watchingCreate.delete(file);
+        this.processFile(file, { manual: false, source });
+        return;
+      }
+      if (i >= delays.length) return this.watchingCreate.delete(file);
+      window.setTimeout(check, delays[i++]);
+    };
+    window.setTimeout(check, delays[i++]);
+  }
+
+  /** この端末・選んでいるAIで、そのまま送れるファイルの大きさの上限 */
+  sendLimit(kind) {
+    const provider = this.currentProvider();
+    let limit = Math.max(1, Number(this.settings.attachMaxMB) || DEFAULT_SETTINGS.attachMaxMB) * MB;
+    if (provider === 'gemini') limit = Math.min(limit, GEMINI_INLINE_MAX);
+    if (provider === 'claude' && kind === 'pdf') limit = Math.min(limit, CLAUDE_PDF_MAX);
+    if (Platform && Platform.isMobile) limit = Math.min(limit, MOBILE_FILE_MAX);
+    return limit;
+  }
+
+  /**
+   * ファイルの中身を AI に渡す形にする。読めなければ { unreadable: 理由 }。
+   * AI に送るのは「ファイルの種類・元のファイル名・貼り付け先のノート名」と、中身（縮小した画像 / PDF / 文字 / 音声・動画）。
+   */
+  async buildAttachmentInput(file, source) {
+    const kind = attachmentKind(file.extension);
+    const provider = this.currentProvider();
+    const size = (file.stat && file.stat.size) || 0;
+    const isMobile = !!(Platform && Platform.isMobile);
+    const header =
+      `ファイルの種類: ${kindLabel(kind)}\n元のファイル名: ${file.name}` +
+      (source ? `\n貼り付け先のノート: ${source.basename}` : '') +
+      '\nこのファイルにタイトルを付けてください。';
+    const head = { kind: 'text', text: header };
+
+    if (kind === 'text') {
+      if (size > 5 * MB) return { kind, unreadable: '大きすぎます' };
+      const text = (await this.app.vault.cachedRead(file)).slice(0, MAX_INPUT_CHARS);
+      if (!text.trim()) return { kind, unreadable: '中身が空です' };
+      return { kind, parts: [head, { kind: 'text', text: '<file>\n' + text + '\n</file>' }] };
+    }
+    if (kind === 'word' || kind === 'slides' || kind === 'sheet') {
+      if (size > Math.max(1, Number(this.settings.attachMaxMB) || DEFAULT_SETTINGS.attachMaxMB) * MB || (isMobile && size > MOBILE_FILE_MAX)) {
+        return { kind, unreadable: '大きすぎます' };
+      }
+      let text = '';
+      try {
+        text = await extractOfficeText(await this.app.vault.readBinary(file), kind);
+      } catch (e) {
+        return { kind, unreadable: '開けませんでした' };
+      }
+      if (countMeaningfulChars(text) < 3) return { kind, unreadable: '文字がありません' };
+      return { kind, parts: [head, { kind: 'text', text: '<file>\n' + text.slice(0, MAX_INPUT_CHARS) + '\n</file>' }] };
+    }
+    if (kind === 'image') {
+      if (size > (isMobile ? MOBILE_IMAGE_MAX : DESKTOP_IMAGE_MAX)) return { kind, unreadable: '大きすぎます' };
+      const mime = MIME_BY_EXT[file.extension.toLowerCase()] || 'image/png';
+      const jpeg = await imageToJpegBase64(await this.app.vault.readBinary(file), mime, isMobile);
+      // 縮小できない形式・環境では送らない（元の画像には撮影場所などが含まれることがあるため）
+      if (!jpeg) return { kind, unreadable: 'この形式の画像は、この端末では読めません' };
+      return { kind, parts: [head, { kind: 'image', mime: 'image/jpeg', data: jpeg }] };
+    }
+    if (kind === 'pdf') {
+      if (size > this.sendLimit(kind)) return { kind, unreadable: '大きすぎます' };
+      return { kind, parts: [head, { kind: 'pdf', data: arrayBufferToBase64(await this.app.vault.readBinary(file)) }] };
+    }
+    if (kind === 'audio' || kind === 'video') {
+      if (provider !== 'gemini') return { kind, unreadable: 'Claude は音声・動画を読めません' };
+      if (size > this.sendLimit(kind)) return { kind, unreadable: '大きすぎます' };
+      const mime = MIME_BY_EXT[file.extension.toLowerCase()];
+      if (!mime) return { kind, unreadable: 'この形式は読めません' };
+      return { kind, parts: [head, { kind: 'media', mime, data: arrayBufferToBase64(await this.app.vault.readBinary(file)) }] };
+    }
+    return { kind, unreadable: 'この種類のファイルは読めません' };
+  }
+
+  async processAttachmentNow(file, { manual, quietErrors, source }) {
+    this.lastFallbackFrom400 = false;
+    if (this.unloaded || !this.fileExists(file)) return 'skipped';
+    if (!manual) {
+      if (Date.now() < this.pausedUntil) return 'skipped';
+      if (!this.isAttachmentEligible(file)) return 'skipped';
+      if (!this.hasKeyOnThisDevice()) {
+        if (!this.isReminderMuted()) this.warnMissingKey();
+        return 'skipped';
+      }
+    }
+    const originalBasename = file.basename;
+    try {
+      const input = await this.buildAttachmentInput(file, source);
+      let title = '';
+      let unreadable = input.unreadable || '';
+      if (input.parts) {
+        // 自動のときは、続けて貼り付けても少し間をあけて送る（回数上限に配慮）
+        if (!manual && this.lastAICallAt) {
+          const wait = AUTO_MIN_INTERVAL_MS - (Date.now() - this.lastAICallAt);
+          if (wait > 0) await new Promise((r) => window.setTimeout(r, wait));
+        }
+        const maxLength = this.maxTitleLength();
+        let raw = '';
+        try {
+          raw = await this.callAI(buildAttachmentPrompt(maxLength, this.settings.extraInstruction), input.parts);
+        } catch (e) {
+          // 送ったファイルの中身・形式が原因のときだけ「読めない」扱い。残高不足・地域制限・キーなどはエラーにする
+          if (e instanceof TitleError && e.contentError) {
+            unreadable = '読み取れませんでした';
+            this.lastFallbackFrom400 = true;
+          } else throw e;
+        }
+        if (!unreadable) {
+          title = sanitizeTitle(raw, maxLength);
+          if (isUnreadableAnswer(raw, title)) unreadable = '中身が読み取れませんでした';
+          else if (!title || isMeaninglessName(title, this.attachPatterns(), true)) unreadable = '使える名前が得られませんでした';
+        }
+      }
+
+      let usedFallback = false;
+      if (unreadable) {
+        // 日時名にするのは、画像・PDF・Office・音声・動画で、元が意味のない名前のときだけ（意味のある名前は壊さない）
+        if (!this.settings.attachFallback || !AUTO_KINDS.has(input.kind) || !this.hasMeaninglessName(file)) {
+          if (manual && !quietErrors) new Notice(`${file.name}：${unreadable}。名前は変えませんでした`, 8000);
+          return 'unreadable';
+        }
+        title = sanitizeTitle(fallbackTitle(input.kind, file.stat && (file.stat.ctime || file.stat.mtime)), 80);
+        usedFallback = true;
+      }
+
+      // 待っている間に削除・手動リネーム・プラグイン停止がなかったか確認
+      if (this.unloaded || !this.fileExists(file)) return 'skipped';
+      if (file.basename !== originalBasename) return 'skipped';
+      if (!manual && !this.isAttachmentEligible(file)) return 'skipped';
+      if (title === file.basename) return 'skipped';
+
+      const newPath = this.findFreePath(file, title, file.extension);
+      if (!newPath) throw new TitleError('同じ名前のファイルが多すぎて名前を変更できません');
+      const oldPath = file.path;
+      await this.renameSafely(file, newPath, source || null);
+      this.lastRename = { file, oldPath, newPath: file.path };
+      new Notice(
+        usedFallback
+          ? `中身を読めなかったため、種類と日時で名前を付けました：${file.name}`
+          : `ファイル名を付けました：${file.name}`
+      );
+      return usedFallback ? 'fallback' : 'renamed';
+    } catch (e) {
+      return this.handleError(e, manual, quietErrors);
+    }
+  }
+
+  /* --- まとめて実行 --- */
+
+  batchTargets(mode) {
+    if (mode === 'attachments') {
+      const excluded = parseLines(this.settings.excludedFolders);
+      return this.app.vault
+        .getFiles()
+        .filter((f) => this.isAttachment(f) && this.isAutoKind(f) && !isExcludedPath(f.path, excluded) && this.hasMeaninglessName(f));
+    }
+    return this.app.vault.getMarkdownFiles().filter((f) => this.isEligible(f));
+  }
+
+  confirmBatch(mode) {
     if (this.batchRunning) {
       new Notice('まとめて名前付けは実行中です（もう一度コマンドを選ぶと中止できます）');
       this.batchCancel = true;
       return;
     }
-    const targets = this.app.vault.getMarkdownFiles().filter((f) => this.isEligible(f));
+    const m = mode === 'attachments' ? 'attachments' : 'notes';
+    const targets = this.batchTargets(m);
     if (targets.length === 0) {
-      new Notice('無題のノートは見つかりませんでした');
+      new Notice(m === 'attachments' ? '中身の分からない名前の添付ファイルは見つかりませんでした' : '無題のノートは見つかりませんでした');
       return;
     }
-    const provider = PROVIDERS[this.settings.provider === 'claude' ? 'claude' : 'gemini'].label;
+    const provider = PROVIDERS[this.currentProvider()].label;
+    const what =
+      m === 'attachments'
+        ? `中身の分からない名前の添付ファイル ${targets.length}件 の中身（画像・PDFなど）を ${provider} に送り、名前を付けます。` +
+          (this.settings.attachFallback ? '読めないものは「種類_日付_時刻」の名前にします。' : '')
+        : `無題のノート ${targets.length}件 の本文を ${provider} に送り、名前を付けます。`;
     new ConfirmModal(
       this.app,
-      `無題のノート ${targets.length}件 の本文を ${provider} に送り、名前を付けます。よろしいですか？\n` +
+      what +
+        'よろしいですか？\n' +
         `（1件ずつ約${BATCH_INTERVAL_MS / 1000}秒間隔で進みます。途中で止めるには、もう一度このコマンドを選びます）`,
-      () => this.runBatch(targets)
+      () => this.runBatch(targets, m)
     ).open();
   }
 
-  async runBatch(targets) {
+  async runBatch(targets, mode) {
+    const m = mode === 'attachments' ? 'attachments' : 'notes';
+    const stillTarget = (f) =>
+      this.fileExists(f) &&
+      (m === 'attachments' ? this.isAttachment(f) && this.isAutoKind(f) && this.hasMeaninglessName(f) : this.isEligible(f));
     this.batchRunning = true;
     this.batchCancel = false;
     let done = 0;
     let stopped = '';
+    let consecutive400 = 0;
     try {
       for (const f of targets) {
         if (this.batchCancel || this.unloaded) {
           stopped = '中止しました';
           break;
         }
-        if (!this.fileExists(f) || !this.isEligible(f)) continue;
+        if (!stillTarget(f)) continue;
+        const callsBefore = this.aiCalls || 0;
         const result = await this.processFile(f, { manual: true, quietErrors: true });
-        if (result === 'renamed') done++;
+        if (result === 'renamed' || result === 'fallback') done++;
         if (result === 'error' && this.lastError && this.lastError.fatal) {
           stopped = `エラーのため中止しました：${this.lastError.message}`;
           break;
         }
-        if (result === 'renamed' || result === 'error') {
-          await new Promise((r) => window.setTimeout(r, BATCH_INTERVAL_MS));
+        // AI に受け付けてもらえない状態が続くなら、何かがおかしいので止める
+        consecutive400 = result === 'fallback' && this.lastFallbackFrom400 ? consecutive400 + 1 : 0;
+        if (consecutive400 >= 3) {
+          stopped = 'AIがファイルを3件続けて受け付けなかったため中止しました（設定やアカウントを確認してください）';
+          break;
         }
+        if ((this.aiCalls || 0) > callsBefore) await new Promise((r) => window.setTimeout(r, BATCH_INTERVAL_MS));
       }
     } finally {
       this.batchRunning = false;
@@ -637,7 +1498,7 @@ class JaAutoTitlePlugin extends Plugin {
   async undoLast() {
     const last = this.lastRename;
     if (!last) {
-      new Notice('元に戻せるタイトル付けがありません');
+      new Notice('元に戻せる名前付けがありません');
       return;
     }
     const { file, oldPath, newPath } = last;
@@ -649,12 +1510,12 @@ class JaAutoTitlePlugin extends Plugin {
       new Notice('元の名前のファイルが既にあるため、元に戻せません');
       return;
     }
-    // 元に戻したノートは、このセッション中は自動で付け直さない
+    // 元に戻したファイルは、このセッション中は自動で付け直さない
     this.optedOut.add(file);
     this.clearTimer(file);
-    await this.app.fileManager.renameFile(file, oldPath);
+    await this.renameSafely(file, oldPath, null);
     this.lastRename = null;
-    new Notice('元の名前に戻しました（このノートは、Obsidianを開き直すまで自動では付けません）');
+    new Notice('元の名前に戻しました（このファイルは、Obsidianを開き直すまで自動では付けません）');
   }
 }
 
@@ -874,6 +1735,82 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
           await plugin.saveSettings();
         })
       );
+
+    this.displayAttachmentSettings(containerEl);
+  }
+
+  displayAttachmentSettings(containerEl) {
+    const plugin = this.plugin;
+    const s = plugin.settings;
+    new Setting(containerEl).setName('添付ファイル（画像・PDFなど）').setHeading();
+
+    const intro = containerEl.createDiv({ cls: 'ja-auto-title-attach-note' });
+    intro.createDiv({
+      text:
+        'ノートに貼り付けた画像・PDF・Word/Excel/PowerPointファイルの中身をAIが読んで、ファイル名を付けます（音声・動画はGeminiのみ）。中身が読めないときは「画像_2026-12-03_120233」のように、種類と日時で重ならない名前にします。テキストファイルなどは、右クリックの「AIでファイル名を付ける」から個別に付けられます。',
+    });
+    intro.createDiv({
+      cls: 'ja-auto-title-attach-warning',
+      text: '有効にすると、ファイルの中身（縮小した画像・PDF・文書の文字・音声や動画）と、元のファイル名・貼り付け先のノート名が、選んだAI（Google または Anthropic）に送られます。個人情報や機密の書類が多いフォルダは「対象外のフォルダ」に入れてください。',
+    });
+
+    new Setting(containerEl)
+      .setName('添付ファイルに自動で名前を付ける')
+      .setDesc('この端末でノートに貼り付けた・ドロップしたファイル（スマホでは添付したファイル）が対象です。同期で届いたファイルには反応しません。')
+      .addDropdown((d) => {
+        d.addOption('off', '付けない')
+          .addOption('meaningless', '中身の分からない名前のときだけ（おすすめ）')
+          .addOption('all', '貼り付けたファイルすべて')
+          .setValue(s.attachMode)
+          .onChange(async (v) => {
+            s.attachMode = v;
+            await plugin.saveSettings();
+            this.display();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName('中身の分からない名前のパターン')
+      .setDesc('1行に1つ。* は「数字・空白・記号（_ - . : など）」の意味で、言葉が入った名前（例：IMG_唐津城）は対象になりません。大文字・小文字は区別しません。まとめて名前付けのコマンドもこの一覧を使います。')
+      .addTextArea((t) => {
+        t.inputEl.rows = 8;
+        t.setValue(s.attachPatterns).onChange(async (v) => {
+          s.attachPatterns = v;
+          await plugin.saveSettings();
+        });
+      })
+      .addExtraButton((b) =>
+        b
+          .setIcon('rotate-ccw')
+          .setTooltip('既定に戻す')
+          .onClick(async () => {
+            s.attachPatterns = DEFAULT_ATTACH_PATTERNS;
+            await plugin.saveSettings();
+            this.display();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName('英数字・日時だけの名前も対象にする')
+      .setDesc('例：3f2a9c1e-5b7d-…、20261203_120233、1701234567890')
+      .addToggle((t) =>
+        t.setValue(s.attachRandomNames).onChange(async (v) => {
+          s.attachRandomNames = v;
+          await plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('読めないときは種類と日時で名前を付ける')
+      .setDesc('例：画像_2026-12-03_120233.png、PDF_2026-12-03_120233.pdf（ファイルができた日時）。同じ名前があれば「 2」を付けて重ならないようにします。元の名前が意味のある名前のときは変えません。')
+      .addToggle((t) =>
+        t.setValue(s.attachFallback).onChange(async (v) => {
+          s.attachFallback = v;
+          await plugin.saveSettings();
+        })
+      );
+
+    this.addNumber(containerEl, '送るファイルの上限（MB）', 'これより大きいPDF・音声・動画は送らず、「読めない」扱いにします（画像は縮小して送ります）。Geminiは14MB、スマホは10MBまでに自動で抑えます。', 'attachMaxMB', 1, 50);
   }
 
   /** 設定画面いちばん上の「この端末の状態」欄 */
@@ -945,4 +1882,17 @@ module.exports._internal = {
   callGemini,
   callClaude,
   listGeminiModels,
+  attachmentKind,
+  globToRegExp,
+  isMeaninglessName,
+  fallbackTitle,
+  readZipEntries,
+  extractOfficeText,
+  rewriteLinks,
+  linkChanges,
+  findLinks,
+  isContentError,
+  textMentionsFile,
+  isUnreadableAnswer,
+  DEFAULT_ATTACH_PATTERNS,
 };
