@@ -1,0 +1,72 @@
+name: 代わりのレビュー（Gemini）
+
+# Codex が上限で使えないときに、Gemini（有料 → 無料の順）で PR を読む。
+# 動かし方：PR に「/ai-review」とコメントする（リポジトリの持ち主だけ）か、Actions から PR 番号を入れて実行。
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR の番号
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: ai-review-${{ github.event.issue.number || github.event.inputs.pr }}
+
+jobs:
+  # テストは鍵を持たない別の仕事で動かす（PR のコードが鍵に触れないように）
+  test:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/ai-review') &&
+       github.event.comment.user.login == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.t.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.issue.number || github.event.inputs.pr }}/head
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: t
+        run: |
+          if npm test > test.log 2>&1; then echo "result=通った" >> "$GITHUB_OUTPUT"; else echo "result=落ちた" >> "$GITHUB_OUTPUT"; fi
+          tail -5 test.log
+
+  review:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: AGENTS.md を PR から読む（文字として渡すだけ）
+        run: git fetch --depth=1 origin "refs/pull/${PR}/head" && git show FETCH_HEAD:AGENTS.md > AGENTS.md 2>/dev/null || true
+        env:
+          PR: ${{ github.event.issue.number || github.event.inputs.pr }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 代わりのレビュー（main の台本で動かす）
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number || github.event.inputs.pr }}
+          GEMINI_API_KEY_PAID: ${{ secrets.GEMINI_API_KEY_PAID }}
+          GEMINI_API_KEY_FREE: ${{ secrets.GEMINI_API_KEY_FREE }}
+          TEST_RESULT: ${{ needs.test.outputs.result }}
+        run: node .github/scripts/ai-review.mjs

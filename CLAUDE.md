@@ -18,3 +18,8 @@
 
 運営者のLINEに通知が届くのは、名前の先頭に【Merge してよい】が付いたPRだけ。
 段階が上がりそうなとき（本番公開・課金開始・利用者の増加）は、Claudeから段階の変更を提案する。
+
+## 特定の AI の上限で止めない（〔ユーザー決定 2026-12-10〕正本は inbox の `開発の品質の決まり.md`）
+- 外の AI のチェックは Codex → Gemini（有料のアカウント）→ Gemini（無料のアカウント）→ ChatGPT → まっさらな別の Claude の順。前が上限なら待たずに次へ
+- Gemini は PR に `/ai-review` とコメントすると動く（`.github/workflows/ai-review.yml`。鍵は Secrets の `GEMINI_API_KEY_PAID`・`GEMINI_API_KEY_FREE`）。結果は PR に「確かめの記録」として残る
+- このプラグインは画像・書類の中身を外の AI に送るので、個人情報に関わる変更は Claude 以外の AI のチェックを1つ以上通してから公開する。十分に確かめられないときは公開せず、理由を PR に書いてメインに知らせる
