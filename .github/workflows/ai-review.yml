@@ -1,0 +1,98 @@
+name: 代わりのレビュー（Gemini）
+
+# Codex が上限で使えないときに、Gemini（有料 → 無料の順）で PR を読む。
+# 動かし方：PR に「/ai-review」とコメントする（リポジトリの持ち主だけ）か、Actions から PR 番号を入れて実行。
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR の番号
+        required: true
+        type: number
+
+permissions:
+  contents: read
+
+jobs:
+  # 読む版（sha）を最初に1回だけ決める
+  pick:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/ai-review') &&
+       github.event.comment.user.login == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.p.outputs.sha }}
+      base: ${{ steps.p.outputs.base }}
+      haskey: ${{ steps.k.outputs.haskey }}
+    steps:
+      - id: p
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.issue.number || github.event.inputs.pr }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '"sha=\(.head.sha)\nbase=\(.base.sha)"' >> "$GITHUB_OUTPUT"
+      - id: k
+        env:
+          A: ${{ secrets.GEMINI_API_KEY_PAID != '' }}
+          B: ${{ secrets.GEMINI_API_KEY_FREE != '' }}
+        run: |
+          if [ "$A" = "true" ] || [ "$B" = "true" ]; then echo "haskey=1" >> "$GITHUB_OUTPUT"; else echo "haskey=0" >> "$GITHUB_OUTPUT"; fi
+
+  # テストは鍵を持たない別の仕事で動かす（PR のコードが鍵に触れないように）
+  test:
+    needs: pick
+    if: needs.pick.outputs.haskey == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ai-review-test-${{ github.event.issue.number || github.event.inputs.pr }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pick.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # 結果は「仕事の結果」（needs.test.result）で読む。手順の中からは書きかえられない
+      - run: npm test
+
+  review:
+    needs: [pick, test]
+    if: always() && needs.pick.result == 'success' && needs.test.result != 'cancelled' && (needs.test.result != 'skipped' || needs.pick.outputs.haskey == '0')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    concurrency:
+      group: ai-review-${{ github.event.issue.number || github.event.inputs.pr }}
+    steps:
+      # 台本と決まり（AGENTS.md）は必ず main のものを使う
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 代わりのレビュー
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number || github.event.inputs.pr }}
+          HEAD_SHA: ${{ needs.pick.outputs.sha }}
+          BASE_SHA: ${{ needs.pick.outputs.base }}
+          GEMINI_API_KEY_PAID: ${{ secrets.GEMINI_API_KEY_PAID }}
+          GEMINI_API_KEY_FREE: ${{ secrets.GEMINI_API_KEY_FREE }}
+          TEST_RESULT: ${{ needs.test.result == 'success' && '通った' || (needs.test.result == 'skipped' && '動かしていない（鍵が無い）' || '落ちた') }}
+        run: node .github/scripts/ai-review.mjs
