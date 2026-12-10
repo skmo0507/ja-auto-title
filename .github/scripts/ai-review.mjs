@@ -81,7 +81,7 @@ let verdict = "公開しない（代わりのレビューができなかった�
 let ok = false;
 if (text) {
   const last = text.trim().split("\n").reverse().find((l) => l.trim());
-  const m = last?.match(/判定[:：]\s*(公開してよい|公開しない.*)\s*$/);
+  const m = last?.replace(/[*_`#>]/g, "").match(/判定[:：]\s*(公開してよい|公開しない.*)\s*$/);
   if (m) { verdict = m[1]; ok = m[1] === "公開してよい"; }
   else verdict = "公開しない（判定の行が無い）";
 }

@@ -25,6 +25,9 @@ jobs:
        github.event.comment.user.login == github.repository_owner)
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       sha: ${{ steps.p.outputs.sha }}
       base: ${{ steps.p.outputs.base }}
@@ -43,8 +46,6 @@ jobs:
     timeout-minutes: 10
     concurrency:
       group: ai-review-test-${{ github.event.issue.number || github.event.inputs.pr }}
-    outputs:
-      result: ${{ steps.r.outputs.result }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,18 +54,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - id: run
-        continue-on-error: true
-        run: npm test
-      # 結果はテストの手順の外で書く（PR のコードが書きかえられないように）
-      - id: r
-        env:
-          OUTCOME: ${{ steps.run.outcome }}
-        run: |
-          if [ "$OUTCOME" = "success" ]; then echo "result=通った" >> "$GITHUB_OUTPUT"; else echo "result=落ちた" >> "$GITHUB_OUTPUT"; fi
+      # 結果は「仕事の結果」（needs.test.result）で読む。手順の中からは書きかえられない
+      - run: npm test
 
   review:
     needs: [pick, test]
+    if: always() && needs.pick.result == 'success' && needs.test.result != 'cancelled' && needs.test.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -91,5 +86,5 @@ jobs:
           BASE_SHA: ${{ needs.pick.outputs.base }}
           GEMINI_API_KEY_PAID: ${{ secrets.GEMINI_API_KEY_PAID }}
           GEMINI_API_KEY_FREE: ${{ secrets.GEMINI_API_KEY_FREE }}
-          TEST_RESULT: ${{ needs.test.outputs.result }}
+          TEST_RESULT: ${{ needs.test.result == 'success' && '通った' || '落ちた' }}
         run: node .github/scripts/ai-review.mjs
