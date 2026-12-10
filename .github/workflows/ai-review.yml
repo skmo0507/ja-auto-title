@@ -10,62 +10,85 @@ on:
       pr:
         description: PR の番号
         required: true
+        type: number
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
-
-concurrency:
-  group: ai-review-${{ github.event.issue.number || github.event.inputs.pr }}
 
 jobs:
-  # テストは鍵を持たない別の仕事で動かす（PR のコードが鍵に触れないように）
-  test:
+  # 読む版（sha）を最初に1回だけ決める
+  pick:
     if: >
       github.event_name == 'workflow_dispatch' ||
       (github.event.issue.pull_request &&
        startsWith(github.event.comment.body, '/ai-review') &&
        github.event.comment.user.login == github.repository_owner)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
+    timeout-minutes: 3
     outputs:
-      result: ${{ steps.t.outputs.result }}
+      sha: ${{ steps.p.outputs.sha }}
+      base: ${{ steps.p.outputs.base }}
+    steps:
+      - id: p
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.issue.number || github.event.inputs.pr }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '"sha=\(.head.sha)\nbase=\(.base.sha)"' >> "$GITHUB_OUTPUT"
+
+  # テストは鍵を持たない別の仕事で動かす（PR のコードが鍵に触れないように）
+  test:
+    needs: pick
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ai-review-test-${{ github.event.issue.number || github.event.inputs.pr }}
+    outputs:
+      result: ${{ steps.r.outputs.result }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/pull/${{ github.event.issue.number || github.event.inputs.pr }}/head
+          ref: ${{ needs.pick.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - id: t
+      - id: run
+        continue-on-error: true
+        run: npm test
+      # 結果はテストの手順の外で書く（PR のコードが書きかえられないように）
+      - id: r
+        env:
+          OUTCOME: ${{ steps.run.outcome }}
         run: |
-          if npm test > test.log 2>&1; then echo "result=通った" >> "$GITHUB_OUTPUT"; else echo "result=落ちた" >> "$GITHUB_OUTPUT"; fi
-          tail -5 test.log
+          if [ "$OUTCOME" = "success" ]; then echo "result=通った" >> "$GITHUB_OUTPUT"; else echo "result=落ちた" >> "$GITHUB_OUTPUT"; fi
 
   review:
-    needs: test
+    needs: [pick, test]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    concurrency:
+      group: ai-review-${{ github.event.issue.number || github.event.inputs.pr }}
     steps:
+      # 台本と決まり（AGENTS.md）は必ず main のものを使う
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - name: AGENTS.md を PR から読む（文字として渡すだけ）
-        run: git fetch --depth=1 origin "refs/pull/${PR}/head" && git show FETCH_HEAD:AGENTS.md > AGENTS.md 2>/dev/null || true
-        env:
-          PR: ${{ github.event.issue.number || github.event.inputs.pr }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: 代わりのレビュー（main の台本で動かす）
+      - name: 代わりのレビュー
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.issue.number || github.event.inputs.pr }}
+          HEAD_SHA: ${{ needs.pick.outputs.sha }}
+          BASE_SHA: ${{ needs.pick.outputs.base }}
           GEMINI_API_KEY_PAID: ${{ secrets.GEMINI_API_KEY_PAID }}
           GEMINI_API_KEY_FREE: ${{ secrets.GEMINI_API_KEY_FREE }}
           TEST_RESULT: ${{ needs.test.outputs.result }}
