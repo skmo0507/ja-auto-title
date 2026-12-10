@@ -31,6 +31,7 @@ jobs:
     outputs:
       sha: ${{ steps.p.outputs.sha }}
       base: ${{ steps.p.outputs.base }}
+      haskey: ${{ steps.k.outputs.haskey }}
     steps:
       - id: p
         env:
@@ -38,10 +39,17 @@ jobs:
           PR: ${{ github.event.issue.number || github.event.inputs.pr }}
         run: |
           gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '"sha=\(.head.sha)\nbase=\(.base.sha)"' >> "$GITHUB_OUTPUT"
+      - id: k
+        env:
+          A: ${{ secrets.GEMINI_API_KEY_PAID != '' }}
+          B: ${{ secrets.GEMINI_API_KEY_FREE != '' }}
+        run: |
+          if [ "$A" = "true" ] || [ "$B" = "true" ]; then echo "haskey=1" >> "$GITHUB_OUTPUT"; else echo "haskey=0" >> "$GITHUB_OUTPUT"; fi
 
   # テストは鍵を持たない別の仕事で動かす（PR のコードが鍵に触れないように）
   test:
     needs: pick
+    if: needs.pick.outputs.haskey == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -59,9 +67,9 @@ jobs:
 
   review:
     needs: [pick, test]
-    if: always() && needs.pick.result == 'success' && needs.test.result != 'cancelled' && needs.test.result != 'skipped'
+    if: always() && needs.pick.result == 'success' && needs.test.result != 'cancelled' && (needs.test.result != 'skipped' || needs.pick.outputs.haskey == '0')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       contents: read
       pull-requests: write
@@ -86,5 +94,5 @@ jobs:
           BASE_SHA: ${{ needs.pick.outputs.base }}
           GEMINI_API_KEY_PAID: ${{ secrets.GEMINI_API_KEY_PAID }}
           GEMINI_API_KEY_FREE: ${{ secrets.GEMINI_API_KEY_FREE }}
-          TEST_RESULT: ${{ needs.test.result == 'success' && '通った' || '落ちた' }}
+          TEST_RESULT: ${{ needs.test.result == 'success' && '通った' || (needs.test.result == 'skipped' && '動かしていない（鍵が無い）' || '落ちた') }}
         run: node .github/scripts/ai-review.mjs
