@@ -150,6 +150,14 @@ assert.strictEqual(RW('[[別のノート]] [リンク](https://example.com/Paste
 // コードの中のリンク風の文字は触らない
 const fenced = '```\n![[Pasted image 1.png]]\n```\n`![[Pasted image 1.png]]` と ![[Pasted image 1.png]]';
 assert.strictEqual(RW(fenced), '```\n![[Pasted image 1.png]]\n```\n`![[Pasted image 1.png]]` と ![[唐津城の夜景.png]]');
+// 新しい名前に空白がある：マークダウンリンクの行き先は %20 にする（<...> の中はそのまま）
+const RW2 = (t) => I.rewriteLinks(t, 'att/IMG_1234.png', 'IMG_1234.png', 'att/2026年度 給与支払報告書.png', '2026年度 給与支払報告書.png');
+assert.strictEqual(RW2('![](att/IMG_1234.png)'), '![](att/2026年度%20給与支払報告書.png)');
+assert.strictEqual(RW2('![](<att/IMG_1234.png>)'), '![](<att/2026年度 給与支払報告書.png>)');
+assert.strictEqual(RW2('![[IMG_1234.png]]'), '![[2026年度 給与支払報告書.png]]');
+// 字下げしたコードブロックの中は触らない（箇条書きの続きは普通の文章）
+const ind = '本文\n\n    ![[IMG_1234.png]]\n    コードの続き\n\n- 箇条書き\n\n    ![[IMG_1234.png]]\n\n![[IMG_1234.png]]';
+assert.strictEqual(RW2(ind), '本文\n\n    ![[IMG_1234.png]]\n    コードの続き\n\n- 箇条書き\n\n    ![[2026年度 給与支払報告書.png]]\n\n![[2026年度 給与支払報告書.png]]');
 // タイトル付きのマークダウンリンク
 assert.strictEqual(RW('![図](att/Pasted%20image%201.png "説明")'), '![図](att/' + encodeURI('唐津城の夜景.png') + ' "説明")');
 // 大文字小文字だけ違う書き方
@@ -240,14 +248,18 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   assert.strictEqual(p.settings.attachMode, 'meaningless');
   assert(p.settings.attachPatterns.includes('Pasted image *'));
 
+  // この端末での貼り付け（ファイル数・種類）を記録する
+  const paste = (n, count = 1, mime = 'image/png') => {
+    p.pasteTokens.push({ time: Date.now() - 100, file: n, remaining: count, mimes: Array(count).fill(mime) });
+  };
   const geminiOK = (text) => () => ({ status: 200, json: { candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] } });
 
   // 1) この端末で貼り付けた画像 → AI の名前に変わり、ノートのリンクも直る
   const note = add('メモ.md', { content: '' });
   editorState.file = note;
-  const img = add('att/Pasted image 20261203120233.png', { bin: new Uint8Array([137, 80, 78, 71]).buffer });
+  const img = add('att/Pasted image 20261203120233.png', { ctime: Date.now(), bin: new Uint8Array([137, 80, 78, 71]).buffer });
   editorState.text = '今日の写真\n![[Pasted image 20261203120233.png]]\n';
-  p.recentPaste = { time: Date.now(), file: note };
+  paste(note);
   nextResponse = geminiOK('唐津城と桜の遠景');
   p.onFileCreated(img);
   await sleep(80);
@@ -272,9 +284,9 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
 
   // 2) 同期で届いたもの（この端末で操作していない） → 何もしない
   requestLog = [];
-  const synced = add('att/Pasted image 20261203130000.png');
+  const synced = add('att/Pasted image 20261203130000.png', { ctime: Date.now() });
   editorState.text += '![[Pasted image 20261203130000.png]]\n';
-  p.recentPaste = null;
+  p.pasteTokens = [];
   p.onFileCreated(synced);
   await sleep(80);
   await p.chain;
@@ -282,17 +294,17 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   assert.strictEqual(synced.name, 'Pasted image 20261203130000.png');
 
   // 3) ノートに貼られていない（ファイル一覧に直接置いた）→ 何もしない
-  const loose = add('att/IMG_0001.jpg');
-  p.recentPaste = { time: Date.now(), file: note };
+  const loose = add('att/IMG_0001.jpg', { ctime: Date.now() });
+  paste(note);
   p.onFileCreated(loose);
   await sleep(80);
   await p.chain;
   assert.strictEqual(requestLog.length, 0);
 
   // 4) 意味のある名前の新しいファイル → 「中身の分からない名前のときだけ」では対象外
-  const named = add('att/見積書_山田様.pdf');
+  const named = add('att/見積書_山田様.pdf', { ctime: Date.now() });
   editorState.text += '![[見積書_山田様.pdf]]\n';
-  p.recentPaste = { time: Date.now(), file: note };
+  paste(note);
   p.onFileCreated(named);
   await sleep(80);
   await p.chain;
@@ -333,7 +345,7 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   // 7) 回数上限（429）→ 名前は変えず、自動なら1分止める（日時名にはしない）
   const lim = add('att/IMG_1111.png');
   editorState.text += '![[IMG_1111.png]]\n';
-  p.recentPaste = { time: Date.now(), file: note };
+  paste(note);
   nextResponse = () => ({ status: 429, json: { error: { message: 'quota' } } });
   assert.strictEqual(await p.processFile(lim, { manual: false, source: note }), 'error');
   assert.strictEqual(lim.name, 'IMG_1111.png');
@@ -430,9 +442,9 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   // 16) 「付けない」設定なら、貼り付けても何もしない
   p.settings.attachMode = 'off';
   requestLog = [];
-  const off = add('att/Pasted image 20261203150000.png');
+  const off = add('att/Pasted image 20261203150000.png', { ctime: Date.now() });
   editorState.text += '![[Pasted image 20261203150000.png]]\n';
-  p.recentPaste = { time: Date.now(), file: note };
+  paste(note);
   p.onFileCreated(off);
   await sleep(50);
   await p.chain;
@@ -443,15 +455,60 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   p.settings.geminiKeyName = '';
   p.missingKeyWarned = false;
   const before = notices.length;
-  const nokey = add('att/Pasted image 20261203160000.png');
+  const nokey = add('att/Pasted image 20261203160000.png', { ctime: Date.now() });
   editorState.text += '![[Pasted image 20261203160000.png]]\n';
-  p.recentPaste = { time: Date.now(), file: note };
+  paste(note);
   p.onFileCreated(nokey);
   await sleep(80);
   await p.chain;
   assert.strictEqual(nokey.name, 'Pasted image 20261203160000.png');
   assert.strictEqual(notices.slice(before).filter((n) => n.includes('端末ごとに必要')).length, 1);
   p.settings.geminiKeyName = 'gem';
+
+  // 19) Codex の指摘：貼り付け1件に対して、同期で届いたもう1件は処理しない／種類が違うものも処理しない
+  requestLog = [];
+  const tokNote = note;
+  const local1 = add('att/Pasted image 20261203170000.png', { ctime: Date.now() });
+  const synced2 = add('att/Pasted image 20261203170001.png', { ctime: Date.now() });
+  const syncedPdf = add('att/scan123.pdf', { ctime: Date.now() });
+  editorState.text += '![[Pasted image 20261203170000.png]]\n![[Pasted image 20261203170001.png]]\n![[scan123.pdf]]\n';
+  p.pasteTokens = [];
+  paste(tokNote, 1, 'image/png');
+  nextResponse = geminiOK('ホワイトボードの写真');
+  p.onFileCreated(synced2.extension === 'png' ? local1 : local1);
+  p.onFileCreated(synced2);
+  p.onFileCreated(syncedPdf);
+  await sleep(120);
+  await p.chain;
+  assert.strictEqual(requestLog.length, 1, '貼り付け1件 → 1件だけ');
+  assert.strictEqual(local1.name, 'ホワイトボードの写真.png');
+  assert.strictEqual(synced2.name, 'Pasted image 20261203170001.png');
+  assert.strictEqual(syncedPdf.name, 'scan123.pdf');
+  // 貼り付けより前にできていたファイル（同期で先に届いていたもの）は対象外
+  requestLog = [];
+  const old = add('att/Pasted image 20261203170002.png', { ctime: Date.now() - 60000 });
+  editorState.text += '![[Pasted image 20261203170002.png]]\n';
+  paste(tokNote, 1, 'image/png');
+  p.onFileCreated(old);
+  await sleep(80);
+  await p.chain;
+  assert.strictEqual(requestLog.length, 0);
+  p.pasteTokens = [];
+
+  // スマホで「添付」した（貼り付けの記録がない）→ 自動では送らず、名前を付けるか聞く
+  mock.Platform.isMobile = true;
+  requestLog = [];
+  const mob = add('att/IMG_8888.jpg', { ctime: Date.now() });
+  editorState.text += '![[IMG_8888.jpg]]\n';
+  p.lastMobileInput = { time: Date.now(), file: note };
+  const nBefore = notices.length;
+  p.onFileCreated(mob);
+  await sleep(80);
+  await p.chain;
+  assert.strictEqual(requestLog.length, 0, 'スマホの添付は自動では送らない');
+  assert(notices.slice(nBefore).some((n) => String(n).includes('AIで名前を付けますか')), notices.slice(nBefore).join('|'));
+  mock.Platform.isMobile = false;
+  p.lastMobileInput = null;
 
   // 18) まとめて名前付け（添付）：意味のない名前だけが対象、401 で止まる
   for (const [k, v] of [...files.entries()]) if (v.f.extension !== 'md') files.delete(k);

@@ -23,7 +23,7 @@ Obsidianで新しく作った「無題のファイル」を、AIが内容から�
 - API keys are stored in Obsidian's **Keychain (SecretStorage)**, never in plugin settings or synced files
 - Exclude folders, or opt out per note with `auto-title: false` in properties
 - Customize title length and add your own instructions (e.g. "prefix the project name")
-- **Attachments (opt-in):** name pasted images, PDFs, Word/Excel/PowerPoint files and (Gemini only) audio/video by reading their content. Unreadable files get a unique name from their type and creation time, such as `画像_2026-12-03_120233.png`. Only files with meaningless names (`Pasted image 2026…`, `IMG_1234`, `スクリーンショット 2026-…`) are renamed by default, only when pasted or dropped on this device, and links in your notes are kept working. Scripts, text and other files are never renamed automatically.
+- **Attachments (opt-in):** name pasted images, PDFs, Word/Excel/PowerPoint files and (Gemini only) audio/video by reading their content. Unreadable files get a unique name from their type and creation time, such as `画像_2026-12-03_120233.png`. Only files with meaningless names (`Pasted image 2026…`, `IMG_1234`, `スクリーンショット 2026-…`) are renamed by default, only when pasted or dropped on this device (files attached with the mobile attach button ask first), and links in your notes are kept working. Scripts, text and other files are never renamed automatically.
 
 ## Disclosures
 
@@ -74,7 +74,7 @@ The Keychain is per device, so set the key once on each device you use. The top 
 - **添付ファイルにも名前を付ける（設定でオン）**：ノートに貼り付けた画像・PDF・Word/Excel/PowerPoint・テキストファイル・（Geminiのみ）音声や動画の中身をAIが読んで、ファイル名を付けます
   - 中身が読めないときは「画像_2026-12-03_120233.png」のように、**種類とファイルができた日時で重ならない名前**にします
   - 既定では「Pasted image 2026…」「IMG_1234」「スクリーンショット 2026-…」のような**数字や日時だけの名前のファイルだけ**が対象。「IMG_唐津城」のように言葉が入った名前は変えません
-  - **この端末でノートに貼り付け・ドロップしたファイル（スマホでは添付したファイル）だけ**が対象。同期で届いたファイルには反応しません
+  - **この端末でノートに貼り付け・ドロップしたファイルだけ**が対象。スマホの「添付」ボタンで追加したファイルは、名前を付けるかをお知らせで確認します。同期で届いたファイルには反応しません
   - スクリプト・テキスト・ZIPなどのファイルは自動では変えません（右クリックから個別に付けることはできます）
   - 名前を変えても、ノートの中のリンク（画像の埋め込み）が切れないように直します
   - コマンド「中身の分からない名前の添付ファイルをまとめて名前付けする」で、溜まった画像なども一括処理できます

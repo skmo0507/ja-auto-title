@@ -682,6 +682,31 @@ function codeRanges(text) {
     const s = m.index;
     if (!ranges.some(([a, b]) => s >= a && s < b)) ranges.push([s, s + m[0].length]);
   }
+  // 4つの空白（またはタブ）で字下げしたコードブロック（空行のあとに始まるもの。箇条書きの続きは除く）
+  const lines = text.split('\n');
+  let offset = 0;
+  let prevBlank = true;
+  let inCode = false;
+  let inList = false;
+  for (const line of lines) {
+    const start = offset;
+    offset += line.length + 1;
+    const blank = line.trim() === '';
+    const indent = (line.match(/^[ \t]*/)[0] || '').replace(/\t/g, '    ').length;
+    const inFence = ranges.some(([a, b]) => start >= a && start < b);
+    if (blank) {
+      prevBlank = true;
+      continue;
+    }
+    if (indent < 4) {
+      inCode = false;
+      inList = /^\s*([-*+]|\d+[.)])\s/.test(line);
+    } else if (!inFence && !inList && (inCode || prevBlank)) {
+      inCode = true;
+      ranges.push([start, start + line.length]);
+    }
+    prevBlank = false;
+  }
   return ranges;
 }
 
@@ -716,14 +741,16 @@ function findLinks(text) {
     if (inCode(m.index)) continue;
     let raw = m[1];
     let offset = m.index + m[0].indexOf(raw, m[0].indexOf(']('));
+    let angle = false;
     if (raw.startsWith('<')) {
       raw = raw.slice(1, -1);
       offset += 1;
+      angle = true;
     }
     if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) continue; // https:// などの外部リンク
     const hash = raw.indexOf('#');
     const target = hash >= 0 ? raw.slice(0, hash) : raw;
-    out.push({ kind: 'md', target, from: offset, to: offset + target.length, encoded: safeDecode(target) !== target });
+    out.push({ kind: 'md', target, from: offset, to: offset + target.length, encoded: safeDecode(target) !== target, angle });
   }
   return out;
 }
@@ -735,7 +762,11 @@ function retarget(link, oldName, newName) {
   const before = decoded.slice(0, decoded.length - oldName.length);
   if (before && !before.endsWith('/')) return null;
   const next = before + newName;
-  return link.encoded ? encodeURI(next) : next;
+  if (link.kind !== 'md') return next;
+  if (link.encoded) return encodeURI(next);
+  if (link.angle) return next; // <...> の中は空白があってもよい
+  // マークダウンリンクの行き先に空白・括弧があるとリンクが壊れるので、その文字だけ %エンコードする
+  return next.replace(/%/g, '%25').replace(/ /g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29');
 }
 
 /**
@@ -856,11 +887,15 @@ class JaAutoTitlePlugin extends Plugin {
       })
     );
 
-    // この端末でファイルを貼り付けた・ドロップした記録。同期で届いたファイルと見分けるのに使う
-    this.recentPaste = null; // { time, file }
+    // この端末でファイルを貼り付けた・ドロップした記録（貼り付けたファイルの数と種類）。
+    // 新しくできたファイルを、この記録と1件ずつ突き合わせて「この端末で貼り付けたもの」と判断する。同期で届いたファイルとは区別する
+    this.pasteTokens = []; // [{ time, file, remaining, mimes: [] }]
     const onPasteLike = (dataTransfer, info) => {
       const files = dataTransfer && dataTransfer.files;
-      if (files && files.length > 0 && info && info.file) this.recentPaste = { time: Date.now(), file: info.file };
+      if (!files || files.length === 0 || !info || !info.file) return;
+      const mimes = Array.from(files).map((f) => String((f && f.type) || ''));
+      this.pasteTokens.push({ time: Date.now(), file: info.file, remaining: files.length, mimes });
+      this.prunePasteTokens();
     };
     this.registerEvent(this.app.workspace.on('editor-paste', (evt, editor, info) => onPasteLike(evt && evt.clipboardData, info)));
     this.registerEvent(this.app.workspace.on('editor-drop', (evt, editor, info) => onPasteLike(evt && evt.dataTransfer, info)));
@@ -1238,44 +1273,95 @@ class JaAutoTitlePlugin extends Plugin {
     return mode === 'all' || this.hasMeaninglessName(file);
   }
 
-  /** この端末で直前に貼り付け・ドロップ（スマホでは操作）したノート。なければ null */
-  recentLocalNote() {
+  prunePasteTokens() {
     const now = Date.now();
-    if (this.recentPaste && now - this.recentPaste.time <= PASTE_WINDOW_MS) return this.recentPaste.file;
-    if (this.lastMobileInput && now - this.lastMobileInput.time <= MOBILE_INPUT_WINDOW_MS) return this.lastMobileInput.file;
-    return null;
+    this.pasteTokens = (this.pasteTokens || []).filter((t) => t.remaining > 0 && now - t.time <= PASTE_WINDOW_MS);
   }
 
-  /** この端末で、いま開いているノートに貼り付けられたファイルなら、そのノートを返す */
-  findLocalSource(file) {
-    const note = this.recentLocalNote();
-    if (!note) return null;
-    const view = this.openViewOf(note);
-    if (!view) return null;
-    return textMentionsFile(view.editor.getValue(), file) ? note : null;
+  /** 貼り付けたファイルの種類（MIME）と、できたファイルの種類が合うか */
+  static mimeMatchesKind(mime, kind) {
+    if (!mime) return true; // 種類が分からないときは数だけで判断する
+    if (kind === 'image') return mime.startsWith('image/');
+    if (kind === 'pdf') return mime === 'application/pdf';
+    if (kind === 'audio') return mime.startsWith('audio/');
+    if (kind === 'video') return mime.startsWith('video/');
+    if (kind === 'word' || kind === 'slides' || kind === 'sheet') return /officedocument|msword|ms-excel|ms-powerpoint|octet-stream/.test(mime);
+    return false;
+  }
+
+  /** このファイルに合う「貼り付けの記録」（まだ使っていないもの）を探す。なければ null */
+  findPasteToken(file) {
+    this.prunePasteTokens();
+    const kind = attachmentKind(file.extension);
+    const created = (file.stat && file.stat.ctime) || Date.now();
+    return (
+      this.pasteTokens.find(
+        (t) =>
+          created >= t.time - 2000 &&
+          t.mimes.some((m) => JaAutoTitlePlugin.mimeMatchesKind(m, kind))
+      ) || null
+    );
+  }
+
+  /** そのノートが開いていて、本文にこのファイルへのリンクがあるか */
+  noteMentions(note, file) {
+    const view = note && this.openViewOf(note);
+    return !!view && textMentionsFile(view.editor.getValue(), file);
   }
 
   /** 新しいファイルができたとき：この端末でノートに貼り付けられたものだけ、名前を付ける */
   onFileCreated(file) {
     if (this.unloaded || !this.isAttachment(file) || !this.isAttachmentEligible(file)) return;
-    // 直前にこの端末で貼り付け・ドロップしていなければ（同期で届いたファイルなど）、何もしない
-    if (!this.recentLocalNote()) return;
+    const token = this.findPasteToken(file);
+    const mobileNote =
+      !token && Platform && Platform.isMobile && this.lastMobileInput && Date.now() - this.lastMobileInput.time <= MOBILE_INPUT_WINDOW_MS
+        ? this.lastMobileInput.file
+        : null;
+    // 直前にこの端末で貼り付け・ドロップ（スマホでは操作）していなければ（同期で届いたファイルなど）、何もしない
+    if (!token && !mobileNote) return;
     if (this.watchingCreate.has(file)) return;
     this.watchingCreate.add(file);
     const delays = [500, 1000, 1500, 2500, 4000];
     let i = 0;
     const check = () => {
-      if (this.unloaded || !this.fileExists(file) || !this.recentLocalNote()) return this.watchingCreate.delete(file);
-      const source = this.findLocalSource(file);
-      if (source) {
+      if (this.unloaded || !this.fileExists(file)) return this.watchingCreate.delete(file);
+      if (token) {
+        if (token.remaining > 0 && this.noteMentions(token.file, file)) {
+          token.remaining--; // 貼り付けた数より多くは受け付けない
+          this.watchingCreate.delete(file);
+          this.processFile(file, { manual: false, source: token.file });
+          return;
+        }
+      } else if (this.noteMentions(mobileNote, file)) {
+        // スマホの「添付」ボタンなどは貼り付けの記録が残らないので、自動では送らず、名前を付けるか聞く
         this.watchingCreate.delete(file);
-        this.processFile(file, { manual: false, source });
+        this.offerToName(file, mobileNote);
         return;
       }
       if (i >= delays.length) return this.watchingCreate.delete(file);
       window.setTimeout(check, delays[i++]);
     };
     window.setTimeout(check, delays[i++]);
+  }
+
+  /** 「このファイルにAIで名前を付けますか？」のお知らせ（ボタンを押したときだけ送る） */
+  offerToName(file, note) {
+    const text = `「${file.name}」にAIで名前を付けますか？`;
+    if (typeof createFragment !== 'function') {
+      new Notice(text + '（ファイルを長押し →「AIでファイル名を付ける」）', 10000);
+      return;
+    }
+    let notice = null;
+    const frag = createFragment((f) => {
+      f.createDiv({ text });
+      const btn = f.createEl('button', { text: '名前を付ける' });
+      btn.addEventListener('click', (evt) => {
+        evt.stopPropagation();
+        if (notice) notice.hide();
+        this.processFile(file, { manual: true, source: note });
+      });
+    });
+    notice = new Notice(frag, 15000);
   }
 
   /** この端末・選んでいるAIで、そのまま送れるファイルの大きさの上限 */
@@ -1756,7 +1842,7 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('添付ファイルに自動で名前を付ける')
-      .setDesc('この端末でノートに貼り付けた・ドロップしたファイル（スマホでは添付したファイル）が対象です。同期で届いたファイルには反応しません。')
+      .setDesc('この端末でノートに貼り付けた・ドロップしたファイルが対象です。スマホの「添付」ボタンで追加したファイルは、名前を付けるかをお知らせで確認します。同期で届いたファイルには反応しません。')
       .addDropdown((d) => {
         d.addOption('off', '付けない')
           .addOption('meaningless', '中身の分からない名前のときだけ（おすすめ）')
