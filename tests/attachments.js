@@ -114,6 +114,11 @@ assert(I.isMeaninglessName('3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90', [], true));
 assert(I.isMeaninglessName('99dfcf56b73d4064f0ecc2054717c0de 1', [], true), '英数字＋重複の番号');
 assert(I.isMeaninglessName('99dfcf56b73d4064f0ecc2054717c0de (2)', [], true));
 assert(!I.isMeaninglessName('2026年 1', [], true));
+assert(I.isMeaninglessName('1234 5', [], true) && I.isMeaninglessName('0001 (2)', [], true), '数字だけの名前は今までどおり');
+assert(!I.isMeaninglessName('Project 2', [], true) && !I.isMeaninglessName('Report (3)', [], true));
+assert(I.isFallbackName('画像_2026-12-03_120233') && I.isFallbackName('PDF_2026-12-03_120233 2'));
+assert(!I.isFallbackName('画像_唐津城'));
+assert(!I.isUnreadableAnswer('原因不明のエラー画面'), '「不明」を含む普通のタイトル');
 assert(I.isMeaninglessName('20261203_120233', [], true));
 assert(I.isMeaninglessName('1701234567890', [], true));
 assert(!I.isMeaninglessName('20261203_120233', [], false));
@@ -517,6 +522,10 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   requestLog = [];
   const imgOnly = add('att/Pasted image 20261212101010.png');
   const noteImg = add('無題のファイル 7.md', { content: '\n\n![[Pasted image 20261212101010.png]]こおう\n' });
+  // この端末で貼り付けていない（同期で届いた・前からある）画像は、中身を送らない
+  assert.strictEqual(await p.processFile(noteImg, { manual: false }), 'short');
+  assert.strictEqual(requestLog.length, 0, '貼り付けていない画像は送らない');
+  p.localAttachments.add(imgOnly); // この端末で貼り付けた画像
   nextResponse = geminiOK('キャプテン風の男性の写真まとめ');
   assert.strictEqual(await p.processFile(noteImg, { manual: false }), 'renamed');
   assert.strictEqual(noteImg.name, 'キャプテン風の男性の写真まとめ.md');
@@ -534,16 +543,47 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   nb = JSON.parse(requestLog[0].body).contents[0].parts;
   assert(nb.every((x) => !x.inlineData), '中身は送らない');
   assert(nb[1].text.includes('唐津城の夜景.jpg'));
-  // 読めない → タイトルは付けない（日時名にもしない）
-  add('att/IMG_4040.png');
+  // 読めない → タイトルは付けない（日時名にもしない）。同じ組み合わせは自動では送り直さない
+  const img4040 = add('att/IMG_4040.png');
+  p.localAttachments.add(img4040);
   const noteBad = add('無題のファイル 9.md', { content: '![[IMG_4040.png]]' });
+  requestLog = [];
   nextResponse = geminiOK('UNREADABLE');
   assert.strictEqual(await p.processFile(noteBad, { manual: false }), 'short');
+  assert.strictEqual(await p.processFile(noteBad, { manual: false }), 'short');
+  assert.strictEqual(await p.processFile(noteBad, { manual: false }), 'short');
+  assert.strictEqual(requestLog.length, 1, '失敗した画像を何度も送らない');
   assert.strictEqual(noteBad.name, '無題のファイル 9.md');
+  // コメントの中の埋め込みは使わない
+  requestLog = [];
+  const noteCmt = add('無題のファイル 12.md', { content: '%% ![[IMG_4040.png]] %%\n<!-- ![[IMG_4040.png]] -->' });
+  assert.strictEqual(await p.processFile(noteCmt, { manual: false }), 'short');
+  assert.strictEqual(requestLog.length, 0);
+  // 読めなかったときの日時名のファイルは手がかりにならないので、送らない
+  add('att/画像_2026-12-03_120233 3.png');
+  const noteFb = add('無題のファイル 13.md', { content: '![[画像_2026-12-03_120233 3.png]]' });
+  assert.strictEqual(await p.processFile(noteFb, { manual: true }), 'short');
+  assert.strictEqual(requestLog.length, 0);
+  // 元に戻した（対象外にした）画像は使わない
+  const undone = add('att/IMG_5050.png');
+  p.localAttachments.add(undone);
+  p.optedOut.add(undone);
+  const noteUndone = add('無題のファイル 14.md', { content: '![[IMG_5050.png]]' });
+  assert.strictEqual(await p.processFile(noteUndone, { manual: false }), 'short');
+  assert.strictEqual(requestLog.length, 0);
+  p.optedOut.delete(undone);
+  // このノートに「名前を付ける」コマンドを実行したら、貼り付けていない画像でも送る（利用者の明示の操作）
+  const oldImg = add('att/IMG_6060.png');
+  const noteCmd = add('無題のファイル 15.md', { content: '![[IMG_6060.png]]' });
+  nextResponse = geminiOK('古い写真のメモ');
+  assert.strictEqual(await p.processFile(noteCmd, { manual: true }), 'renamed');
+  assert.strictEqual(requestLog.length, 1);
+  assert(JSON.parse(requestLog[0].body).contents[0].parts[1].inlineData);
+  assert.strictEqual(oldImg.name, 'IMG_6060.png');
   // 添付ファイルの名前付けがオフなら、画像は送らない（今までどおり「短すぎる」）
   p.settings.attachMode = 'off';
   requestLog = [];
-  const noteOff = add('無題のファイル 10.md', { content: '![[IMG_4040.png]]' });
+  const noteOff = add('無題のファイル 10.md', { content: '![[IMG_6060.png]]' });
   assert.strictEqual(await p.processFile(noteOff, { manual: true }), 'short');
   assert.strictEqual(requestLog.length, 0);
   assert(notices[notices.length - 1].includes('添付ファイルの名前付けをオン'));

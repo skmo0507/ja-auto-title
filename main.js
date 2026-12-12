@@ -462,12 +462,13 @@ function globToRegExp(glob) {
 function isMeaninglessName(basename, patterns, includeRandom) {
   if (patterns.some((p) => globToRegExp(p).test(basename))) return true;
   if (includeRandom) {
-    // 「… 1」「… (2)」のような重複の番号は外して判断する
-    const b = basename.trim().replace(/\s+\(?\d{1,3}\)?$/, '');
+    const raw = basename.trim();
+    // UUID・16進の名前は「… 1」「… (2)」のような重複の番号を外して判断する
+    const b = raw.replace(/\s+\(?\d{1,3}\)?$/, '');
     // UUID・16進・数字・日時だけの名前（例: 3f2a9c1e-5b7d…, 20261203_120233, 1701234567890）
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b)) return true;
     if (/^[0-9a-f]{12,}$/i.test(b) && /\d/.test(b) && /[a-f]/i.test(b)) return true;
-    if (/^[0-9_\-\s.:]{6,}$/.test(b)) return true;
+    if (/^[0-9_\-\s.:()]{6,}$/.test(raw)) return true;
   }
   return false;
 }
@@ -484,6 +485,16 @@ function fallbackTitle(kind, time) {
   return `${kindLabel(kind)}_${date}_${clock}`;
 }
 
+/** 「画像_2026-12-03_120233」のような、読めなかったときに付けた名前か（中身の手がかりにならない） */
+function isFallbackName(basename) {
+  const kinds = Object.values(ATTACH_KINDS)
+    .map((k) => k.label)
+    .concat(['ファイル'])
+    .map(escapeRegExp)
+    .join('|');
+  return new RegExp(`^(${kinds})_\\d{4}-\\d{2}-\\d{2}_\\d{6}( \\d+)?$`).test(String(basename || '').trim());
+}
+
 function buildAttachmentPrompt(maxLength, extra) {
   let p =
     'あなたはファイル整理の担当者です。渡されたファイル（画像・PDF・文書・音声など）の中身を見て、そのファイルのファイル名にする日本語のタイトルを1つだけ考えてください。\n' +
@@ -498,7 +509,8 @@ function buildAttachmentPrompt(maxLength, extra) {
   return p;
 }
 
-const REFUSAL = /申し訳|できません|わかりません|分かりません|読み取れ|判読|確認できない|不明|I can'?t|I cannot|I'?m unable|unable to|sorry/i;
+// AI の断りの文（タイトルとしては使わない）。「原因不明の…」のような普通のタイトルは引っかけない
+const REFUSAL = /申し訳|できません|わかりません|分かりません|判読でき|I can'?t|I cannot|I'?m unable|unable to|sorry/i;
 
 /** AI の返事が「読めない」の意味か（UNREADABLE の飾り付きや、断りの文も含む） */
 function isUnreadableAnswer(raw, title) {
@@ -829,6 +841,8 @@ class JaAutoTitlePlugin extends Plugin {
     this.batchRunning = false;
     this.lastRename = null; // { file, oldPath, newPath }
     this.watchingCreate = new Set(); // 貼り付け直後で、ノートに入るのを待っているファイル
+    this.localAttachments = new Set(); // この端末でこのセッション中に貼り付けた・名前付けを実行した添付ファイル
+    this.noteAttachTried = new Set(); // 画像などからノートのタイトルを付けようとした組み合わせ
 
     await this.migratePlainKeys();
     this.addSettingTab(new JaAutoTitleSettingTab(this.app, this));
@@ -885,6 +899,7 @@ class JaAutoTitlePlugin extends Plugin {
       this.app.vault.on('delete', (file) => {
         this.clearTimer(file);
         this.optedOut.delete(file);
+        if (this.localAttachments) this.localAttachments.delete(file);
       })
     );
 
@@ -1230,12 +1245,12 @@ class JaAutoTitlePlugin extends Plugin {
       if (countMeaningfulChars(body) < minChars) {
         // 文字が少ないノートでも、画像などが貼ってあれば（添付ファイルの名前付けがオンのとき）その中身から付ける
         const att = this.settings.attachMode !== 'off' ? this.firstEmbeddedAttachment(content, file) : null;
-        title = att ? await this.titleNoteFromAttachment(att, body) : null;
+        title = att ? await this.titleNoteFromAttachment(file, att, body, { manual, quietErrors }) : null;
         if (!title) {
           if (manual && !quietErrors) {
             new Notice(
               att
-                ? '貼ってあるファイルの中身を読み取れなかったため、タイトルを付けませんでした'
+                ? '貼ってあるファイルからはタイトルを付けられませんでした'
                 : `本文が短すぎます（${minChars}文字以上、または画像などを貼ったノートで付けられます。画像から付けるには、設定で添付ファイルの名前付けをオンにしてください）`,
               8000
             );
@@ -1266,21 +1281,41 @@ class JaAutoTitlePlugin extends Plugin {
   /** ノートに埋め込まれた最初の添付ファイル（画像・PDF・Office・音声・動画）。なければ null */
   firstEmbeddedAttachment(content, note) {
     const excluded = parseLines(this.settings.excludedFolders);
-    for (const link of findLinks(content)) {
+    // プロパティ（frontmatter）とコメント（%%…%%、<!-- -->）の中の埋め込みは使わない
+    const visible = stripFrontmatter(content).replace(/%%[\s\S]*?%%/g, '').replace(/<!--[\s\S]*?-->/g, '');
+    for (const link of findLinks(visible)) {
       if (!link.embed) continue;
       const linkpath = link.kind === 'md' ? safeDecode(link.target) : link.target;
       if (!linkpath) continue;
       const dest = this.app.metadataCache.getFirstLinkpathDest(linkpath, note.path);
-      if (dest instanceof TFile && this.isAttachment(dest) && this.isAutoKind(dest) && !isExcludedPath(dest.path, excluded)) return dest;
+      if (
+        dest instanceof TFile &&
+        this.isAttachment(dest) &&
+        this.isAutoKind(dest) &&
+        !this.optedOut.has(dest) &&
+        !isExcludedPath(dest.path, excluded)
+      ) {
+        return dest;
+      }
     }
     return null;
   }
 
   /**
    * 文字の少ないノートに、貼ってあるファイルからタイトルを付ける。付けられなければ null。
-   * ファイルにすでに意味のある名前があれば、その名前（文字）だけを送り、中身は送らない。
+   * - ファイルにすでに意味のある名前があれば、その名前（文字）だけを送り、中身は送らない
+   * - 中身を送るのは、この端末でこのセッション中に貼り付けた（または名前付けを実行した）ファイルか、
+   *   このノートに対して「名前を付ける」コマンドを実行したときだけ
+   * - 一度付けられなかった組み合わせ（ノート × ファイルの版）は、このセッション中は自動で送り直さない
    */
-  async titleNoteFromAttachment(att, body) {
+  async titleNoteFromAttachment(note, att, body, { manual, quietErrors }) {
+    if (isFallbackName(att.basename)) return null; // 読めなかったファイル。名前も中身も手がかりにならない
+    const key = `${note.path}|${att.path}|${(att.stat && att.stat.mtime) || 0}`;
+    if (!manual && this.noteAttachTried.has(key)) return null;
+    const meaningless = this.hasMeaninglessName(att);
+    const allowContent = this.localAttachments.has(att) || (manual && !quietErrors);
+    if (meaningless && !allowContent) return null;
+
     const maxLength = this.maxTitleLength();
     const placeholders = parseLines(this.settings.placeholders);
     const system =
@@ -1289,22 +1324,31 @@ class JaAutoTitlePlugin extends Plugin {
       '\n- 中身が読み取れず、意味のあるタイトルを付けられない場合は、UNREADABLE とだけ出力する';
     const memoText = { kind: 'text', text: 'このメモにタイトルを付けてください。\nメモの文字: ' + (body.trim() ? body.trim() : '（なし）') };
     let parts;
-    if (!this.hasMeaninglessName(att)) {
+    if (!meaningless) {
       parts = [memoText, { kind: 'text', text: `メモに貼られたファイルの名前: ${att.name}` }];
     } else {
       const input = await this.buildAttachmentInput(att, null);
-      if (!input.parts) return null;
+      if (!input.parts) {
+        this.noteAttachTried.add(key);
+        return null;
+      }
       parts = [memoText, ...input.parts.slice(1)]; // ファイル名などの見出しは送らず、中身だけ
     }
+    if (!manual && this.lastAICallAt) {
+      const wait = AUTO_MIN_INTERVAL_MS - (Date.now() - this.lastAICallAt);
+      if (wait > 0) await new Promise((r) => window.setTimeout(r, wait));
+    }
+    this.noteAttachTried.add(key);
     let raw = '';
     try {
       raw = await this.callAI(system, parts);
     } catch (e) {
       if (e instanceof TitleError && e.contentError) return null;
+      this.noteAttachTried.delete(key); // キー・上限などの問題は、直ったあとにまた試せるようにする
       throw e;
     }
     const title = sanitizeTitle(raw, maxLength);
-    if (isUnreadableAnswer(raw, title) || !title) return null;
+    if (!title || /UNREADABLE/i.test(raw) || /UNREADABLE/i.test(title)) return null;
     if (isPlaceholderName(title, placeholders) || isMeaninglessName(title, this.attachPatterns(), true)) return null;
     return title;
   }
@@ -1388,6 +1432,7 @@ class JaAutoTitlePlugin extends Plugin {
       if (token) {
         if (token.remaining > 0 && this.noteMentions(token.file, file)) {
           token.remaining--; // 貼り付けた数より多くは受け付けない
+          this.localAttachments.add(file);
           this.watchingCreate.delete(file);
           this.processFile(file, { manual: false, source: token.file });
           return;
@@ -1418,6 +1463,7 @@ class JaAutoTitlePlugin extends Plugin {
       btn.addEventListener('click', (evt) => {
         evt.stopPropagation();
         if (notice) notice.hide();
+        this.localAttachments.add(file);
         this.processFile(file, { manual: true, source: note });
       });
     });
@@ -1492,6 +1538,7 @@ class JaAutoTitlePlugin extends Plugin {
 
   async processAttachmentNow(file, { manual, quietErrors, source }) {
     this.lastFallbackFrom400 = false;
+    if (manual) this.localAttachments.add(file); // 利用者が自分で実行した（送ることに同意した）ファイル
     if (this.unloaded || !this.fileExists(file)) return 'skipped';
     if (!manual) {
       if (Date.now() < this.pausedUntil) return 'skipped';
@@ -1592,7 +1639,8 @@ class JaAutoTitlePlugin extends Plugin {
       m === 'attachments'
         ? `中身の分からない名前の添付ファイル ${targets.length}件 の中身（画像・PDFなど）を ${provider} に送り、名前を付けます。` +
           (this.settings.attachFallback ? '読めないものは「種類_日付_時刻」の名前にします。' : '')
-        : `無題のノート ${targets.length}件 の本文を ${provider} に送り、名前を付けます。`;
+        : `無題のノート ${targets.length}件 の本文を ${provider} に送り、名前を付けます。` +
+          (this.settings.attachMode !== 'off' ? '文字が少ないノートは、貼ってあるファイルの名前を使います。' : '');
     new ConfirmModal(
       this.app,
       what +
@@ -2035,6 +2083,7 @@ module.exports._internal = {
   readZipEntries,
   extractOfficeText,
   rewriteLinks,
+  isFallbackName,
   linkChanges,
   findLinks,
   isContentError,
