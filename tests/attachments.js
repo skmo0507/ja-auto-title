@@ -111,6 +111,9 @@ for (const n of ['唐津城の夜景', '見積書_山田様', 'imagination', 'pr
   assert.strictEqual(I.isMeaninglessName(n, pats, true), false, n);
 }
 assert(I.isMeaninglessName('3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90', [], true));
+assert(I.isMeaninglessName('99dfcf56b73d4064f0ecc2054717c0de 1', [], true), '英数字＋重複の番号');
+assert(I.isMeaninglessName('99dfcf56b73d4064f0ecc2054717c0de (2)', [], true));
+assert(!I.isMeaninglessName('2026年 1', [], true));
 assert(I.isMeaninglessName('20261203_120233', [], true));
 assert(I.isMeaninglessName('1701234567890', [], true));
 assert(!I.isMeaninglessName('20261203_120233', [], false));
@@ -509,6 +512,47 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   assert(notices.slice(nBefore).some((n) => String(n).includes('AIで名前を付けますか')), notices.slice(nBefore).join('|'));
   mock.Platform.isMobile = false;
   p.lastMobileInput = null;
+
+  // 20) 画像だけのノート：添付ファイルの名前付けがオンなら、画像の中身からノートのタイトルを付ける
+  requestLog = [];
+  const imgOnly = add('att/Pasted image 20261212101010.png');
+  const noteImg = add('無題のファイル 7.md', { content: '\n\n![[Pasted image 20261212101010.png]]こおう\n' });
+  nextResponse = geminiOK('キャプテン風の男性の写真まとめ');
+  assert.strictEqual(await p.processFile(noteImg, { manual: false }), 'renamed');
+  assert.strictEqual(noteImg.name, 'キャプテン風の男性の写真まとめ.md');
+  let nb = JSON.parse(requestLog[0].body).contents[0].parts;
+  assert(nb[0].text.includes('メモの文字: こおう'), nb[0].text);
+  assert.strictEqual(nb[1].inlineData.mimeType, 'image/jpeg', '縮小した画像を送る');
+  assert(!JSON.stringify(nb).includes('Pasted image'), 'ファイル名などの見出しは送らない');
+  assert.strictEqual(imgOnly.name, 'Pasted image 20261212101010.png', '添付ファイル自体の名前はここでは変えない');
+  // 貼ってある画像にすでに意味のある名前があれば、名前（文字）だけを送る
+  requestLog = [];
+  add('att/唐津城の夜景.jpg');
+  const noteNamed = add('無題のファイル 8.md', { content: '![[唐津城の夜景.jpg]]' });
+  nextResponse = geminiOK('唐津城の夜景の写真');
+  assert.strictEqual(await p.processFile(noteNamed, { manual: false }), 'renamed');
+  nb = JSON.parse(requestLog[0].body).contents[0].parts;
+  assert(nb.every((x) => !x.inlineData), '中身は送らない');
+  assert(nb[1].text.includes('唐津城の夜景.jpg'));
+  // 読めない → タイトルは付けない（日時名にもしない）
+  add('att/IMG_4040.png');
+  const noteBad = add('無題のファイル 9.md', { content: '![[IMG_4040.png]]' });
+  nextResponse = geminiOK('UNREADABLE');
+  assert.strictEqual(await p.processFile(noteBad, { manual: false }), 'short');
+  assert.strictEqual(noteBad.name, '無題のファイル 9.md');
+  // 添付ファイルの名前付けがオフなら、画像は送らない（今までどおり「短すぎる」）
+  p.settings.attachMode = 'off';
+  requestLog = [];
+  const noteOff = add('無題のファイル 10.md', { content: '![[IMG_4040.png]]' });
+  assert.strictEqual(await p.processFile(noteOff, { manual: true }), 'short');
+  assert.strictEqual(requestLog.length, 0);
+  assert(notices[notices.length - 1].includes('添付ファイルの名前付けをオン'));
+  p.settings.attachMode = 'meaningless';
+  // コードの中の埋め込みは使わない
+  requestLog = [];
+  const noteCode = add('無題のファイル 11.md', { content: '```\n![[IMG_4040.png]]\n```' });
+  assert.strictEqual(await p.processFile(noteCode, { manual: false }), 'short');
+  assert.strictEqual(requestLog.length, 0);
 
   // 18) まとめて名前付け（添付）：意味のない名前だけが対象、401 で止まる
   for (const [k, v] of [...files.entries()]) if (v.f.extension !== 'md') files.delete(k);

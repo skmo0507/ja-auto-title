@@ -1,7 +1,7 @@
 {
   "id": "ja-auto-title",
   "name": "Japanese Auto Title",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "minAppVersion": "1.11.4",
   "description": "Generate Japanese titles for untitled notes and attachments with AI and rename them automatically. Works with Google Gemini (free tier available) or Anthropic Claude, on desktop and mobile.",
   "author": "KT",

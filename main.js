@@ -462,7 +462,8 @@ function globToRegExp(glob) {
 function isMeaninglessName(basename, patterns, includeRandom) {
   if (patterns.some((p) => globToRegExp(p).test(basename))) return true;
   if (includeRandom) {
-    const b = basename.trim();
+    // 「… 1」「… (2)」のような重複の番号は外して判断する
+    const b = basename.trim().replace(/\s+\(?\d{1,3}\)?$/, '');
     // UUID・16進・数字・日時だけの名前（例: 3f2a9c1e-5b7d…, 20261203_120233, 1701234567890）
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(b)) return true;
     if (/^[0-9a-f]{12,}$/i.test(b) && /\d/.test(b) && /[a-f]/i.test(b)) return true;
@@ -734,7 +735,7 @@ function findLinks(text) {
     const cut = inner.search(/[|#]/);
     const target = cut >= 0 ? inner.slice(0, cut) : inner;
     const from = m.index + m[0].indexOf('[[') + 2;
-    out.push({ kind: 'wiki', target, from, to: from + target.length, encoded: false });
+    out.push({ kind: 'wiki', target, from, to: from + target.length, encoded: false, embed: m[0].startsWith('!') });
   }
   const md = /!?\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^)\s\n]+)(?:\s+"[^"\n]*"|\s+'[^'\n]*')?\s*\)/g;
   while ((m = md.exec(text))) {
@@ -750,7 +751,7 @@ function findLinks(text) {
     if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) continue; // https:// などの外部リンク
     const hash = raw.indexOf('#');
     const target = hash >= 0 ? raw.slice(0, hash) : raw;
-    out.push({ kind: 'md', target, from: offset, to: offset + target.length, encoded: safeDecode(target) !== target, angle });
+    out.push({ kind: 'md', target, from: offset, to: offset + target.length, encoded: safeDecode(target) !== target, angle, embed: m[0].startsWith('!') });
   }
   return out;
 }
@@ -1225,12 +1226,25 @@ class JaAutoTitlePlugin extends Plugin {
       const content = await this.app.vault.cachedRead(file);
       const body = prepareBody(content);
       const minChars = Math.max(1, Number(this.settings.minChars) || DEFAULT_SETTINGS.minChars);
+      let title;
       if (countMeaningfulChars(body) < minChars) {
-        if (manual && !quietErrors) new Notice(`本文が短すぎます（${minChars}文字以上で付けられます）`);
-        return 'short';
+        // 文字が少ないノートでも、画像などが貼ってあれば（添付ファイルの名前付けがオンのとき）その中身から付ける
+        const att = this.settings.attachMode !== 'off' ? this.firstEmbeddedAttachment(content, file) : null;
+        title = att ? await this.titleNoteFromAttachment(att, body) : null;
+        if (!title) {
+          if (manual && !quietErrors) {
+            new Notice(
+              att
+                ? '貼ってあるファイルの中身を読み取れなかったため、タイトルを付けませんでした'
+                : `本文が短すぎます（${minChars}文字以上、または画像などを貼ったノートで付けられます。画像から付けるには、設定で添付ファイルの名前付けをオンにしてください）`,
+              8000
+            );
+          }
+          return 'short';
+        }
+      } else {
+        title = await this.generateTitle(body);
       }
-
-      const title = await this.generateTitle(body);
 
       // 待っている間に削除・手動リネーム・プラグイン停止がなかったか確認
       if (this.unloaded || !this.fileExists(file)) return 'skipped';
@@ -1247,6 +1261,52 @@ class JaAutoTitlePlugin extends Plugin {
     } catch (e) {
       return this.handleError(e, manual, quietErrors);
     }
+  }
+
+  /** ノートに埋め込まれた最初の添付ファイル（画像・PDF・Office・音声・動画）。なければ null */
+  firstEmbeddedAttachment(content, note) {
+    const excluded = parseLines(this.settings.excludedFolders);
+    for (const link of findLinks(content)) {
+      if (!link.embed) continue;
+      const linkpath = link.kind === 'md' ? safeDecode(link.target) : link.target;
+      if (!linkpath) continue;
+      const dest = this.app.metadataCache.getFirstLinkpathDest(linkpath, note.path);
+      if (dest instanceof TFile && this.isAttachment(dest) && this.isAutoKind(dest) && !isExcludedPath(dest.path, excluded)) return dest;
+    }
+    return null;
+  }
+
+  /**
+   * 文字の少ないノートに、貼ってあるファイルからタイトルを付ける。付けられなければ null。
+   * ファイルにすでに意味のある名前があれば、その名前（文字）だけを送り、中身は送らない。
+   */
+  async titleNoteFromAttachment(att, body) {
+    const maxLength = this.maxTitleLength();
+    const placeholders = parseLines(this.settings.placeholders);
+    const system =
+      buildSystemPrompt(maxLength, this.settings.extraInstruction) +
+      '\n- メモには画像などのファイルが貼られている。そのファイルの中身（または名前）から、メモ全体のタイトルを考える' +
+      '\n- 中身が読み取れず、意味のあるタイトルを付けられない場合は、UNREADABLE とだけ出力する';
+    const memoText = { kind: 'text', text: 'このメモにタイトルを付けてください。\nメモの文字: ' + (body.trim() ? body.trim() : '（なし）') };
+    let parts;
+    if (!this.hasMeaninglessName(att)) {
+      parts = [memoText, { kind: 'text', text: `メモに貼られたファイルの名前: ${att.name}` }];
+    } else {
+      const input = await this.buildAttachmentInput(att, null);
+      if (!input.parts) return null;
+      parts = [memoText, ...input.parts.slice(1)]; // ファイル名などの見出しは送らず、中身だけ
+    }
+    let raw = '';
+    try {
+      raw = await this.callAI(system, parts);
+    } catch (e) {
+      if (e instanceof TitleError && e.contentError) return null;
+      throw e;
+    }
+    const title = sanitizeTitle(raw, maxLength);
+    if (isUnreadableAnswer(raw, title) || !title) return null;
+    if (isPlaceholderName(title, placeholders) || isMeaninglessName(title, this.attachPatterns(), true)) return null;
+    return title;
   }
 
   /* --- 添付ファイル --- */
@@ -1833,7 +1893,7 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
     const intro = containerEl.createDiv({ cls: 'ja-auto-title-attach-note' });
     intro.createDiv({
       text:
-        'ノートに貼り付けた画像・PDF・Word/Excel/PowerPointファイルの中身をAIが読んで、ファイル名を付けます（音声・動画はGeminiのみ）。中身が読めないときは「画像_2026-12-03_120233」のように、種類と日時で重ならない名前にします。テキストファイルなどは、右クリックの「AIでファイル名を付ける」から個別に付けられます。',
+        'ノートに貼り付けた画像・PDF・Word/Excel/PowerPointファイルの中身をAIが読んで、ファイル名を付けます（音声・動画はGeminiのみ）。中身が読めないときは「画像_2026-12-03_120233」のように、種類と日時で重ならない名前にします。テキストファイルなどは、右クリックの「AIでファイル名を付ける」から個別に付けられます。オンにすると、画像だけを貼った無題のノートにも、その画像の中身からタイトルを付けます。',
     });
     intro.createDiv({
       cls: 'ja-auto-title-attach-warning',

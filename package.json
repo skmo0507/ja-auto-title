@@ -1,6 +1,6 @@
 {
   "name": "ja-auto-title",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Obsidian plugin: generate Japanese titles for untitled notes with AI (Gemini / Claude) and rename them automatically.",
   "private": true,
   "license": "MIT",

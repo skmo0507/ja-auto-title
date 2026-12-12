@@ -23,7 +23,7 @@ Obsidianで新しく作った「無題のファイル」を、AIが内容から�
 - API keys are stored in Obsidian's **Keychain (SecretStorage)**, never in plugin settings or synced files
 - Exclude folders, or opt out per note with `auto-title: false` in properties
 - Customize title length and add your own instructions (e.g. "prefix the project name")
-- **Attachments (opt-in):** name pasted images, PDFs, Word/Excel/PowerPoint files and (Gemini only) audio/video by reading their content. Unreadable files get a unique name from their type and creation time, such as `画像_2026-12-03_120233.png`. Only files with meaningless names (`Pasted image 2026…`, `IMG_1234`, `スクリーンショット 2026-…`) are renamed by default, only when pasted or dropped on this device (files attached with the mobile attach button ask first), and links in your notes are kept working. Scripts, text and other files are never renamed automatically.
+- **Attachments (opt-in):** name pasted images, PDFs, Word/Excel/PowerPoint files and (Gemini only) audio/video by reading their content. Unreadable files get a unique name from their type and creation time, such as `画像_2026-12-03_120233.png`. Only files with meaningless names (`Pasted image 2026…`, `IMG_1234`, `スクリーンショット 2026-…`) are renamed by default, only when pasted or dropped on this device (files attached with the mobile attach button ask first), and links in your notes are kept working. Scripts, text and other files are never renamed automatically. Untitled notes that contain little text but an embedded image or document are titled from that attachment (only when attachment naming is on; if the attachment already has a meaningful name, only the name is sent).
 
 ## Disclosures
 
@@ -78,6 +78,7 @@ The Keychain is per device, so set the key once on each device you use. The top 
   - スクリプト・テキスト・ZIPなどのファイルは自動では変えません（右クリックから個別に付けることはできます）
   - 名前を変えても、ノートの中のリンク（画像の埋め込み）が切れないように直します
   - コマンド「中身の分からない名前の添付ファイルをまとめて名前付けする」で、溜まった画像なども一括処理できます
+  - 画像だけを貼った無題のノート（文字が少ないノート）にも、貼った画像の中身からタイトルを付けます。画像にすでに意味のある名前があれば、その名前だけを使います
 
 ### 入れ方
 
