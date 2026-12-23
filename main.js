@@ -1446,6 +1446,13 @@ class JaAutoTitlePlugin extends Plugin {
     return 'error';
   }
 
+  /** ノートを送る直前の確認（読み込みや待ち時間の間にオフにされていないか） */
+  canSendNote(note, manual, sweep) {
+    if (this.unloaded || !this.fileExists(note)) return false;
+    if (sweep) return this.isSweepReady(note);
+    return manual || (this.settings.autoTitle && this.isEligible(note));
+  }
+
   async processNoteNow(file, { manual, quietErrors, sweep }) {
     if (this.unloaded || !this.fileExists(file)) return 'skipped';
     if (sweep && !this.isSweepReady(file)) return 'skipped';
@@ -1466,7 +1473,7 @@ class JaAutoTitlePlugin extends Plugin {
       if (countMeaningfulChars(body) < minChars) {
         // 文字が少ないノートでも、画像などが貼ってあれば（添付ファイルの名前付けがオンのとき）その中身から付ける
         const att = this.settings.attachMode !== 'off' ? this.firstEmbeddedAttachment(content, file) : null;
-        title = att ? await this.titleNoteFromAttachment(file, att, body, { manual, quietErrors }) : null;
+        title = att ? await this.titleNoteFromAttachment(file, att, body, { manual, quietErrors, sweep }) : null;
         if (!title) {
           if (manual && !quietErrors) {
             new Notice(
@@ -1479,6 +1486,7 @@ class JaAutoTitlePlugin extends Plugin {
           return 'short';
         }
       } else {
+        if (!this.canSendNote(file, manual, sweep)) return 'skipped';
         title = await this.generateTitle(body);
       }
 
@@ -1530,7 +1538,7 @@ class JaAutoTitlePlugin extends Plugin {
    *   このノートに対して「名前を付ける」コマンドを実行したときだけ
    * - 一度付けられなかった組み合わせ（ノート × ファイルの版）は、このセッション中は自動で送り直さない
    */
-  async titleNoteFromAttachment(note, att, body, { manual, quietErrors }) {
+  async titleNoteFromAttachment(note, att, body, { manual, quietErrors, sweep }) {
     if (isFallbackName(att.basename)) return null; // 読めなかったファイル。名前も中身も手がかりにならない
     const key = `${note.path}|${att.path}|${(att.stat && att.stat.mtime) || 0}`;
     if (!manual && this.noteAttachTried.has(key)) return null;
@@ -1560,6 +1568,7 @@ class JaAutoTitlePlugin extends Plugin {
       const wait = AUTO_MIN_INTERVAL_MS - (Date.now() - this.lastAICallAt);
       if (wait > 0) await new Promise((r) => window.setTimeout(r, wait));
     }
+    if (!this.canSendNote(note, manual, sweep) || (!manual && this.settings.attachMode === 'off')) return null;
     this.noteAttachTried.add(key);
     let raw = '';
     try {
@@ -1783,6 +1792,10 @@ class JaAutoTitlePlugin extends Plugin {
           const wait = AUTO_MIN_INTERVAL_MS - (Date.now() - this.lastAICallAt);
           if (wait > 0) await new Promise((r) => window.setTimeout(r, wait));
         }
+        // 読み込みや待ち時間の間に、設定をオフにされたり消されたりしていないか、送る直前に確かめる
+        if (this.unloaded || !this.fileExists(file)) return 'skipped';
+        if (!manual && !this.isAttachmentEligible(file)) return 'skipped';
+        if (sweep && !this.isSweepReady(file)) return 'skipped';
         const maxLength = this.maxTitleLength();
         let raw = '';
         try {

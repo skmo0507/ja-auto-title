@@ -718,6 +718,28 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   mid.stat.mtime = Date.now();
   await p.sweep();
   assert.strictEqual(typing.name, '無題のファイル 22.md');
+  // ファイルを読んでいる間にオフにされた → 送らない
+  const slow = add('att/IMG_7006.png');
+  const realRead = app.vault.readBinary;
+  app.vault.readBinary = async (f) => {
+    p.setSweepOn(false);
+    return realRead(f);
+  };
+  requestLog = [];
+  nextResponse = geminiOK('送られてはいけない');
+  await p.sweep();
+  assert.strictEqual(requestLog.length, 0, '読み込み中にオフ → 送らない');
+  p.localAttachments.add(slow);
+  app.vault.readBinary = async (f) => {
+    p.settings.attachMode = 'off';
+    return realRead(f);
+  };
+  await p.processFile(slow, { manual: false });
+  assert.strictEqual(requestLog.length, 0);
+  app.vault.readBinary = realRead;
+  p.settings.attachMode = 'meaningless';
+  p.setSweepOn(true);
+  slow.stat.mtime = Date.now();
   // 意味のある名前は、「すべて」の設定でも見回りでは変えない
   p.settings.attachMode = 'all';
   add('att/契約書_佐藤様.png');
