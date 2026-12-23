@@ -660,8 +660,13 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   assert.strictEqual(s3.name, 'file (9).js');
   app.metadataCache.resolvedLinks = {};
   // 元に戻したファイルは、開き直したあと（optedOut が空）も付け直さない
-  await p.undoLast();
+  assert(!p.lastRename || p.lastRename.file !== sNote, '手動の「元に戻す」を横取りしない');
+  await p.undoSweep();
   assert.strictEqual(sNote.name, '無題のファイル 21.md');
+  assert.strictEqual(s1.name, 'IMG_7001.png');
+  // 別のフォルダへ移しても、戻した目印が付いていく
+  await app.fileManager.renameFile(s1, 'b/IMG_7001.png');
+  p.moveUndoMark(s1, 'att/IMG_7001.png');
   p.optedOut.clear();
   requestLog = [];
   assert.strictEqual(await p.sweep(), 0);
@@ -680,13 +685,49 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   requestLog = [];
   nextResponse = () => ({ status: 429, json: { error: { message: 'quota' } } });
   await p.sweep();
-  p.pausedUntil = 0;
+  assert.strictEqual(p.pausedUntil <= Date.now(), true, '普段の自動名付けは止めない');
   await p.sweep();
   assert.strictEqual(requestLog.length, 1);
+  assert(p.isSweepPaused());
+  // 1件だけの問題（安全のためのブロック）→ 飛ばして次へ進み、送り直さない
+  p.setSweepPause(0);
+  p.sweepDeferred.clear();
+  requestLog = [];
+  nextResponse = () =>
+    requestLog.length === 1
+      ? { status: 200, json: { promptFeedback: { blockReason: 'SAFETY' } } }
+      : geminiOK('次の写真')();
+  assert.strictEqual(await p.sweep(), 1);
+  assert.strictEqual(requestLog.length, 2);
+  await p.sweep();
+  assert.strictEqual(requestLog.length, 2);
+  // 送っている間にオフにされた・書かれた → 名前を変えない
+  const mid = add('att/IMG_7005.png');
+  nextResponse = () => {
+    p.setSweepOn(false);
+    return geminiOK('途中でオフ')();
+  };
+  await p.sweep();
+  assert.strictEqual(mid.name, 'IMG_7005.png');
+  p.setSweepOn(true);
+  const typing = add('無題のファイル 22.md', { content: '書きかけのメモです。まだ続きを書いているところなので待ってほしい。' });
+  nextResponse = () => {
+    typing.stat.mtime = Date.now();
+    return geminiOK('書きかけ')();
+  };
+  mid.stat.mtime = Date.now();
+  await p.sweep();
+  assert.strictEqual(typing.name, '無題のファイル 22.md');
+  // 意味のある名前は、「すべて」の設定でも見回りでは変えない
+  p.settings.attachMode = 'all';
+  add('att/契約書_佐藤様.png');
+  requestLog = [];
+  await p.sweep();
+  assert.strictEqual(requestLog.length, 0);
+  p.settings.attachMode = 'meaningless';
   // 対象外のフォルダ
-  p.sweepPausedUntil = 0;
   p.settings.excludedFolders = 'att';
-  assert.strictEqual(p.sweepTargets(true).length, 0);
+  assert.strictEqual(p.findNameless().attachments.length, 0);
   p.settings.excludedFolders = '';
   p.setSweepOn(false);
 

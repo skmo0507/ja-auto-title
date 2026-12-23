@@ -62,13 +62,16 @@ const BATCH_INTERVAL_MS = 4000;
 const LOCAL_MUTE_KEY = 'ja-auto-title-mute-missing-key';
 // 「おかたづけ」：ほかの端末から届いた・前からあるファイルにも名前を付ける（端末ごとの設定。同期しない）
 const LOCAL_SWEEP_KEY = 'ja-auto-title-sweep';
-const LOCAL_SWEEP_SKIP_KEY = 'ja-auto-title-sweep-skip';
+const LOCAL_SWEEP_TRIED_KEY = 'ja-auto-title-sweep-tried';
+const LOCAL_SWEEP_UNDO_KEY = 'ja-auto-title-sweep-undo';
+const LOCAL_SWEEP_PAUSE_KEY = 'ja-auto-title-sweep-pause';
 const SWEEP_START_MS = 60 * 1000; // 起動してから最初に見回るまで
 const SWEEP_EVERY_MS = 10 * 60 * 1000;
 const SWEEP_SETTLE_MS = 2 * 60 * 1000; // 届いた・書かれた直後のファイルは待つ（元の端末が名前を付ける時間を残す）
 const SWEEP_ERROR_PAUSE_MS = 60 * 60 * 1000;
 const SWEEP_MAX_PER_RUN = 30;
-const SWEEP_SKIP_MAX = 1000;
+const SWEEP_MAX_FILES = 100;
+const SWEEP_SKIP_MAX = 5000;
 const DEVICE_NOTE =
   'APIキーは、この端末の中だけに保存されます（同期されません）。Mac・Windows・iPhone・iPadなど、使う端末ごとに一度ずつ設定してください。';
 const MISSING_KEY_NOTICE =
@@ -855,7 +858,8 @@ class JaAutoTitlePlugin extends Plugin {
     this.firstSeen = new Map(); // TFile -> この端末に現れた時刻
     this.sweepTimer = null;
     this.sweepRunning = false;
-    this.sweepPausedUntil = 0;
+    this.sweepDeferred = new Set(); // サービス側のエラーに当たったファイル（次は最後に回す）
+    this.lastSweep = []; // 直前のおかたづけで付けた名前 [{ file, oldPath, newPath }]
 
     await this.migratePlainKeys();
     this.addSettingTab(new JaAutoTitleSettingTab(this.app, this));
@@ -887,6 +891,12 @@ class JaAutoTitlePlugin extends Plugin {
       id: 'undo-last-title',
       name: '直前の名前付けを元に戻す',
       callback: () => this.undoLast(),
+    });
+
+    this.addCommand({
+      id: 'undo-last-sweep',
+      name: 'ほかの端末のファイルへの直前の名前付けを、まとめて元に戻す',
+      callback: () => this.undoSweep(),
     });
 
     this.registerEvent(
@@ -951,8 +961,10 @@ class JaAutoTitlePlugin extends Plugin {
         this.app.vault.on('create', (file) => {
           this.firstSeen.set(file, Date.now());
           this.onFileCreated(file);
+          if (!this.sweepRunning) this.scheduleSweep(SWEEP_SETTLE_MS + 10 * 1000); // 届いたら、落ち着いたころに見回る
         })
       );
+      this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.moveUndoMark(file, oldPath)));
       this.scheduleSweep(SWEEP_START_MS);
     });
   }
@@ -1014,12 +1026,17 @@ class JaAutoTitlePlugin extends Plugin {
   setSweepOn(on) {
     if (!this.hasLocalStorage()) return;
     this.app.saveLocalStorage(LOCAL_SWEEP_KEY, on ? '1' : null);
-    this.sweepPausedUntil = 0;
-    if (on) this.scheduleSweep(1000);
-    else if (this.sweepTimer) {
-      window.clearTimeout(this.sweepTimer);
-      this.sweepTimer = null;
-    }
+    this.setSweepPause(0);
+    this.scheduleSweep(1000); // オフのときは、予定を取り消すだけ
+  }
+
+  /** エラーのあとの休み。開き直しても続くように、端末に保存する */
+  setSweepPause(until) {
+    this.app.saveLocalStorage(LOCAL_SWEEP_PAUSE_KEY, until ? String(until) : null);
+  }
+
+  isSweepPaused() {
+    return Date.now() < (Number(this.app.loadLocalStorage(LOCAL_SWEEP_PAUSE_KEY)) || 0);
   }
 
   scheduleSweep(delay) {
@@ -1037,91 +1054,141 @@ class JaAutoTitlePlugin extends Plugin {
     }, delay);
   }
 
-  sweepSkipList() {
+  loadMarks(storageKey) {
     try {
-      const v = JSON.parse(this.app.loadLocalStorage(LOCAL_SWEEP_SKIP_KEY) || '[]');
+      const v = JSON.parse(this.app.loadLocalStorage(storageKey) || '[]');
       return Array.isArray(v) ? v : [];
     } catch (e) {
       return [];
     }
   }
 
-  addSweepSkip(key) {
+  addMark(storageKey, mark) {
     if (!this.hasLocalStorage()) return;
-    const list = this.sweepSkipList().filter((k) => k !== key);
-    list.push(key);
-    this.app.saveLocalStorage(LOCAL_SWEEP_SKIP_KEY, JSON.stringify(list.slice(-SWEEP_SKIP_MAX)));
+    const list = this.loadMarks(storageKey).filter((k) => k !== mark);
+    list.push(mark);
+    this.app.saveLocalStorage(storageKey, JSON.stringify(list.slice(-SWEEP_SKIP_MAX)));
   }
 
   /** 元に戻したファイルの目印（同じ名前の別のファイルとは区別する） */
-  undoKey(file) {
-    return `undo|${file.path}|${(file.stat && file.stat.ctime) || 0}`;
+  undoMark(file, path) {
+    return `${path || file.path}|${(file.stat && file.stat.ctime) || 0}`;
   }
 
-  /** 名前を付けられなかったファイルの目印（中身が変わればまた試す） */
-  triedKey(file) {
-    return `tried|${file.path}|${(file.stat && file.stat.mtime) || 0}`;
+  /** 名前を付けられなかったファイルの目印（中身や使うAIが変わればまた試す） */
+  triedMark(file) {
+    return `${file.path}|${(file.stat && file.stat.mtime) || 0}|${this.currentProvider()}`;
   }
 
-  /** おかたづけの対象。添付ファイルを先に、ノートをあとに並べる（ノートは添付ファイルの名前を手がかりにするため） */
-  sweepTargets(ignoreSettle) {
-    const skip = new Set(this.sweepSkipList());
-    const now = Date.now();
-    const ok = (f) => {
-      if (skip.has(this.undoKey(f)) || skip.has(this.triedKey(f))) return false;
-      if (ignoreSettle) return true;
-      const changed = Math.max(this.firstSeen.get(f) || 0, (f.stat && f.stat.mtime) || 0);
-      return now - changed >= SWEEP_SETTLE_MS;
+  /** 元に戻したファイルを別のフォルダへ移しても、目印が付いていくようにする */
+  moveUndoMark(file, oldPath) {
+    if (!(file instanceof TFile) || !this.hasLocalStorage()) return;
+    const old = this.undoMark(file, oldPath);
+    const list = this.loadMarks(LOCAL_SWEEP_UNDO_KEY);
+    if (!list.includes(old)) return;
+    this.app.saveLocalStorage(LOCAL_SWEEP_UNDO_KEY, JSON.stringify(list.filter((k) => k !== old).concat(this.undoMark(file))));
+  }
+
+  /** 届いた・書かれた直後でないか */
+  isSettled(file) {
+    const changed = Math.max(this.firstSeen.get(file) || 0, (file.stat && file.stat.mtime) || 0);
+    return Date.now() - changed >= SWEEP_SETTLE_MS;
+  }
+
+  /** おかたづけで名前を付けてよいファイルか。送る前と、名前を変える直前にも確かめる */
+  isSweepReady(file) {
+    if (this.unloaded || !this.isSweepOn() || !this.isSettled(file)) return false;
+    if (this.loadMarks(LOCAL_SWEEP_UNDO_KEY).includes(this.undoMark(file))) return false;
+    if (file.extension === 'md') return this.settings.autoTitle && this.isEligible(file);
+    return this.isAttachmentEligible(file) && this.hasMeaninglessName(file);
+  }
+
+  /** 名前のないファイル。添付ファイルとノートを分けて返す */
+  findNameless() {
+    const undone = new Set(this.loadMarks(LOCAL_SWEEP_UNDO_KEY));
+    const tried = new Set(this.loadMarks(LOCAL_SWEEP_TRIED_KEY));
+    const ok = (f) => !this.optedOut.has(f) && !undone.has(this.undoMark(f)) && !tried.has(this.triedMark(f));
+    return {
+      attachments: this.batchTargets('attachments').filter(ok),
+      // プロパティ（auto-title: false）をまだ読み込めていないノートは、次の見回りに回す
+      notes: this.batchTargets('notes').filter((f) => this.app.metadataCache.getFileCache(f) && ok(f)),
     };
-    const attachments =
-      this.settings.attachMode === 'off'
-        ? []
-        : this.batchTargets('attachments').filter((f) => this.isAttachmentEligible(f) && ok(f));
-    // プロパティ（auto-title: false）をまだ読み込めていないノートは、次の見回りに回す
-    const notes = this.settings.autoTitle
-      ? this.batchTargets('notes').filter((f) => this.app.metadataCache.getFileCache(f) && ok(f))
-      : [];
-    return attachments.concat(notes);
+  }
+
+  /** キー・上限・残高・通信など、どのファイルでも起きる問題か（そのファイルだけの問題と分ける） */
+  isServiceError(e) {
+    if (!e || e.contentError) return false;
+    return !!(e.network || e.fatal || e.status);
   }
 
   async sweep() {
-    if (this.unloaded || this.sweepRunning || this.batchRunning || !this.isSweepOn()) return 0;
-    if (!this.hasKeyOnThisDevice() || Date.now() < this.sweepPausedUntil || Date.now() < this.pausedUntil) return 0;
+    if (this.sweepRunning || this.batchRunning || this.unloaded || !this.isSweepOn()) return 0;
+    if (!this.hasKeyOnThisDevice() || this.isSweepPaused() || Date.now() < this.pausedUntil) return 0;
     this.sweepRunning = true;
-    let done = 0;
+    const renamed = [];
     let calls = 0;
-    let consecutive400 = 0;
+    let reads = 0;
+    let badInRow = 0;
     try {
-      for (const f of this.sweepTargets(false)) {
-        if (calls >= SWEEP_MAX_PER_RUN) break;
-        if (this.unloaded || this.batchRunning || !this.isSweepOn()) break;
-        if (!this.fileExists(f)) continue;
-        const key = this.triedKey(f);
-        const before = this.aiCalls || 0;
-        const result = await this.processFile(f, { manual: false, silent: true });
-        const called = (this.aiCalls || 0) > before;
-        if (called) calls++;
-        if (result === 'renamed' || result === 'fallback') done++;
-        if (result === 'error') {
-          // キー・上限・残高などの問題。すぐには繰り返さない
-          this.sweepPausedUntil = Date.now() + SWEEP_ERROR_PAUSE_MS;
+      const found = this.findNameless();
+      // 添付ファイルを先にする（ノートは添付ファイルの名前を手がかりにするため）
+      const all = found.attachments.concat(found.notes);
+      const targets = all.filter((f) => !this.sweepDeferred.has(f)).concat(all.filter((f) => this.sweepDeferred.has(f)));
+      for (const f of targets) {
+        if (calls >= SWEEP_MAX_PER_RUN || reads >= SWEEP_MAX_FILES) break;
+        if (this.batchRunning || !this.isSweepOn() || Date.now() < this.pausedUntil) break;
+        if (!this.fileExists(f) || !this.isSweepReady(f)) continue;
+        const mark = this.triedMark(f);
+        const oldPath = f.path;
+        const opts = { manual: false, sweep: true };
+        const result = await this.processFile(f, opts);
+        if (f.extension !== 'md') reads++;
+        if (opts.called) calls++;
+        if (result === 'renamed' || result === 'fallback') {
+          renamed.push({ file: f, oldPath, newPath: f.path });
+          this.sweepDeferred.delete(f);
+        } else if (result === 'error' && this.isServiceError(this.lastError)) {
+          this.sweepDeferred.add(f);
+          this.setSweepPause(Date.now() + SWEEP_ERROR_PAUSE_MS);
+          new Notice(`Auto Title：${this.lastError.message}\n（ほかの端末のファイルの名前付けを1時間休みます）`, 8000);
+          break;
+        } else if (result === 'error' || result === 'unreadable' || (result === 'short' && opts.called)) {
+          // このファイルだけの問題。中身が変わるまで送り直さず、次のファイルへ進む
+          this.addMark(LOCAL_SWEEP_TRIED_KEY, mark);
+        }
+        const rejected = opts.called && (result === 'error' || (result === 'fallback' && this.lastFallbackFrom400));
+        if (rejected) badInRow++;
+        else if (opts.called) badInRow = 0;
+        if (badInRow >= 3) {
+          this.setSweepPause(Date.now() + SWEEP_ERROR_PAUSE_MS);
+          new Notice('Auto Title：AIがファイルを3件続けて受け付けなかったため、ほかの端末のファイルの名前付けを1時間休みます', 8000);
           break;
         }
-        // 送っても名前を付けられなかったファイルは、中身が変わるまで送り直さない
-        if (called && (result === 'short' || result === 'unreadable' || result === 'skipped')) this.addSweepSkip(key);
-        consecutive400 = result === 'fallback' && this.lastFallbackFrom400 ? consecutive400 + 1 : 0;
-        if (consecutive400 >= 3) {
-          this.sweepPausedUntil = Date.now() + SWEEP_ERROR_PAUSE_MS;
-          new Notice('Auto Title：AIがファイルを3件続けて受け付けなかったため、自動の名前付けを1時間止めます', 8000);
-          break;
-        }
-        if (called) await new Promise((r) => window.setTimeout(r, BATCH_INTERVAL_MS));
+        if (opts.called) await new Promise((r) => window.setTimeout(r, BATCH_INTERVAL_MS));
       }
     } finally {
       this.sweepRunning = false;
     }
-    if (done > 0) new Notice(`Auto Title：名前のなかったファイル ${done}件に名前を付けました`, 8000);
-    return done;
+    if (renamed.length > 0) {
+      this.lastSweep = renamed;
+      const names = renamed.slice(0, 5).map((r) => `・${r.file.name}`).join('\n');
+      const more = renamed.length > 5 ? `\nほか${renamed.length - 5}件` : '';
+      new Notice(`Auto Title：名前のなかったファイル ${renamed.length}件に名前を付けました\n${names}${more}`, 10000);
+    }
+    return renamed.length;
+  }
+
+  /** 直前のおかたづけで付けた名前を、すべて元に戻す */
+  async undoSweep() {
+    const list = this.lastSweep;
+    if (!list.length) {
+      new Notice('元に戻せる自動の名前付けがありません（Obsidianを開き直すと戻せなくなります）');
+      return;
+    }
+    this.lastSweep = [];
+    let done = 0;
+    for (const entry of list.slice().reverse()) if (!(await this.undoEntry(entry))) done++;
+    new Notice(`${done} / ${list.length}件を元の名前に戻しました`, 8000);
   }
 
   async loadSettings() {
@@ -1243,9 +1310,14 @@ class JaAutoTitlePlugin extends Plugin {
     if (!apiKey) {
       throw new TitleError('この端末ではAPIキーが未設定です。APIキーは端末ごとに必要です（設定 → Japanese Auto Title）', true);
     }
-    return provider === 'claude'
-      ? callClaude(apiKey, s.claudeModel || PROVIDERS.claude.defaultModel, system, user)
-      : callGemini(apiKey, s.geminiModel || PROVIDERS.gemini.defaultModel, system, user);
+    try {
+      return await (provider === 'claude'
+        ? callClaude(apiKey, s.claudeModel || PROVIDERS.claude.defaultModel, system, user)
+        : callGemini(apiKey, s.geminiModel || PROVIDERS.gemini.defaultModel, system, user));
+    } catch (e) {
+      if (e && !(e instanceof TitleError)) e.network = true; // 圏外など、送れなかった
+      throw e;
+    }
   }
 
   /** 同じフォルダで空いているファイル名を探す（大文字小文字の違いも同じ名前とみなす） */
@@ -1347,16 +1419,24 @@ class JaAutoTitlePlugin extends Plugin {
     if (this.queued.has(file)) return Promise.resolve('skipped');
     this.queued.add(file);
     const work = () => (file.extension === 'md' ? this.processNoteNow(file, opts) : this.processAttachmentNow(file, opts));
-    const run = () => work().finally(() => this.queued.delete(file));
+    const run = () => {
+      const before = this.aiCalls || 0;
+      return work().finally(() => {
+        opts.called = (this.aiCalls || 0) > before; // この1件で AI に送ったか
+        this.queued.delete(file);
+      });
+    };
     const p = this.chain.then(run, run);
     this.chain = p.catch(() => {});
     return p;
   }
 
-  handleError(e, manual, quietErrors) {
+  handleError(e, manual, quietErrors, sweep) {
     const msg = (e && e.message) || String(e);
     console.error('[ja-auto-title]', msg);
-    if (!manual) {
+    if (sweep) {
+      // 知らせる・休むの判断は sweep() がする
+    } else if (!manual) {
       this.pausedUntil = Date.now() + ERROR_PAUSE_MS;
       new Notice(`Auto Title：${msg}\n（1分間、自動実行を止めます）`, 8000);
     } else if (!quietErrors) {
@@ -1366,8 +1446,9 @@ class JaAutoTitlePlugin extends Plugin {
     return 'error';
   }
 
-  async processNoteNow(file, { manual, quietErrors, silent }) {
+  async processNoteNow(file, { manual, quietErrors, sweep }) {
     if (this.unloaded || !this.fileExists(file)) return 'skipped';
+    if (sweep && !this.isSweepReady(file)) return 'skipped';
     if (!manual) {
       if (Date.now() < this.pausedUntil) return 'skipped';
       if (!this.isEligible(file)) return 'skipped';
@@ -1404,17 +1485,18 @@ class JaAutoTitlePlugin extends Plugin {
       // 待っている間に削除・手動リネーム・プラグイン停止がなかったか確認
       if (this.unloaded || !this.fileExists(file)) return 'skipped';
       if (!manual && !this.isEligible(file)) return 'skipped';
+      if (sweep && !this.isSweepReady(file)) return 'skipped'; // 送っている間に書かれた・オフにされた
       if (title === file.basename) return 'skipped';
 
       const newPath = this.findFreePath(file, title, 'md');
       if (!newPath) throw new TitleError('同じ名前のファイルが多すぎて名前を変更できません');
       const oldPath = file.path;
       await this.renameSafely(file, newPath, null);
-      this.lastRename = { file, oldPath, newPath: file.path };
-      if (!silent) new Notice(`タイトルを付けました：${file.basename}`);
+      if (!sweep) this.lastRename = { file, oldPath, newPath: file.path };
+      if (!sweep) new Notice(`タイトルを付けました：${file.basename}`);
       return 'renamed';
     } catch (e) {
-      return this.handleError(e, manual, quietErrors);
+      return this.handleError(e, manual, quietErrors, sweep);
     }
   }
 
@@ -1580,8 +1662,8 @@ class JaAutoTitlePlugin extends Plugin {
       } else if (this.noteMentions(mobileNote, file)) {
         // スマホの「添付」ボタンなどは貼り付けの記録が残らないので、自動では送らず、名前を付けるか聞く
         this.watchingCreate.delete(file);
-        if (this.isSweepOn()) this.processFile(file, { manual: false, source: mobileNote });
-        else this.offerToName(file, mobileNote);
+        // 見回りがオンなら、少し待ってからまとめて名前を付ける（同期で届いたものと区別できないため、すぐには付けない）
+        if (!this.isSweepOn() || !this.hasMeaninglessName(file)) this.offerToName(file, mobileNote);
         return;
       }
       if (i >= delays.length) return this.watchingCreate.delete(file);
@@ -1677,10 +1759,11 @@ class JaAutoTitlePlugin extends Plugin {
     return { kind, unreadable: 'この種類のファイルは読めません' };
   }
 
-  async processAttachmentNow(file, { manual, quietErrors, source, silent }) {
+  async processAttachmentNow(file, { manual, quietErrors, source, sweep }) {
     this.lastFallbackFrom400 = false;
     if (manual) this.localAttachments.add(file); // 利用者が自分で実行した（送ることに同意した）ファイル
     if (this.unloaded || !this.fileExists(file)) return 'skipped';
+    if (sweep && !this.isSweepReady(file)) return 'skipped';
     if (!manual) {
       if (Date.now() < this.pausedUntil) return 'skipped';
       if (!this.isAttachmentEligible(file)) return 'skipped';
@@ -1733,14 +1816,15 @@ class JaAutoTitlePlugin extends Plugin {
       if (this.unloaded || !this.fileExists(file)) return 'skipped';
       if (file.basename !== originalBasename) return 'skipped';
       if (!manual && !this.isAttachmentEligible(file)) return 'skipped';
+      if (sweep && !this.isSweepReady(file)) return 'skipped'; // 送っている間に書かれた・オフにされた
       if (title === file.basename) return 'skipped';
 
       const newPath = this.findFreePath(file, title, file.extension);
       if (!newPath) throw new TitleError('同じ名前のファイルが多すぎて名前を変更できません');
       const oldPath = file.path;
       await this.renameSafely(file, newPath, source || null);
-      this.lastRename = { file, oldPath, newPath: file.path };
-      if (!silent) {
+      if (!sweep) this.lastRename = { file, oldPath, newPath: file.path };
+      if (!sweep) {
         new Notice(
           usedFallback
             ? `中身を読めなかったため、種類と日時で名前を付けました：${file.name}`
@@ -1749,7 +1833,7 @@ class JaAutoTitlePlugin extends Plugin {
       }
       return usedFallback ? 'fallback' : 'renamed';
     } catch (e) {
-      return this.handleError(e, manual, quietErrors);
+      return this.handleError(e, manual, quietErrors, sweep);
     }
   }
 
@@ -1832,26 +1916,28 @@ class JaAutoTitlePlugin extends Plugin {
     new Notice(`${stopped ? stopped + '\n' : ''}${done} / ${targets.length}件に名前を付けました`, 8000);
   }
 
-  async undoLast() {
-    const last = this.lastRename;
-    if (!last) {
-      new Notice('元に戻せる名前付けがありません');
-      return;
-    }
-    const { file, oldPath, newPath } = last;
-    if (!this.fileExists(file) || file.path !== newPath) {
-      new Notice('その後ファイルが移動・変更されたため、元に戻せません');
-      return;
-    }
-    if (this.app.vault.getAbstractFileByPath(oldPath)) {
-      new Notice('元の名前のファイルが既にあるため、元に戻せません');
-      return;
-    }
-    // 元に戻したファイルは、このセッション中は自動で付け直さない
+  /** 1件を元の名前に戻す。戻せなければ理由を返す */
+  async undoEntry({ file, oldPath, newPath }) {
+    if (!this.fileExists(file) || file.path !== newPath) return 'その後ファイルが移動・変更されたため、元に戻せません';
+    if (this.app.vault.getAbstractFileByPath(oldPath)) return '元の名前のファイルが既にあるため、元に戻せません';
+    // 元に戻したファイルは、自動で付け直さない
     this.optedOut.add(file);
     this.clearTimer(file);
     await this.renameSafely(file, oldPath, null);
-    this.addSweepSkip(this.undoKey(file)); // 開き直したあとも、おかたづけの対象にしない
+    this.addMark(LOCAL_SWEEP_UNDO_KEY, this.undoMark(file)); // 開き直したあとも、見回りの対象にしない
+    return '';
+  }
+
+  async undoLast() {
+    if (!this.lastRename) {
+      new Notice('元に戻せる名前付けがありません');
+      return;
+    }
+    const problem = await this.undoEntry(this.lastRename);
+    if (problem) {
+      new Notice(problem);
+      return;
+    }
     this.lastRename = null;
     new Notice('元の名前に戻しました（このファイルは、Obsidianを開き直すまで自動では付けません）');
   }
@@ -2122,13 +2208,27 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
               this.display();
               return;
             }
-            const count = plugin.sweepTargets(true).length;
+            if (!plugin.hasKeyOnThisDevice()) {
+              new Notice('先に、この端末のAPIキーを設定してください', 8000);
+              return;
+            }
+            const found = plugin.findNameless();
+            const turnOnAttach = s.attachMode === 'off';
+            const notesPart = s.autoTitle
+              ? `無題のノート ${found.notes.length}件`
+              : 'ノートは対象外（「自動でタイトルを付ける」がオフのため）';
             new ConfirmModal(
               this.app,
-              `今、名前のないファイルが ${count}件あります。これらと、これから届くファイルの中身（ノートの本文・画像・PDFなど）を ${PROVIDERS[plugin.currentProvider()].label} に送り、名前を付けます。\n` +
+              `今、名前のないファイルは次のとおりです：${notesPart}、中身の分からない名前の添付ファイル ${found.attachments.length}件。\n` +
+                `これらと、これから届くファイルの中身（ノートの本文・画像・PDFなど）を ${PROVIDERS[plugin.currentProvider()].label} に送り、名前を付けます。\n` +
+                (turnOnAttach ? '「添付ファイルに自動で名前を付ける」も「中身の分からない名前のときだけ」に変わります。\n' : '') +
                 '見られたくない書類や写真があるフォルダは、先に「対象外のフォルダ」に入れてください。\n' +
                 'オンにするのは1台だけにしてください。Obsidianを開いている間だけ動きます。',
-              () => {
+              async () => {
+                if (turnOnAttach) {
+                  s.attachMode = 'meaningless';
+                  await plugin.saveSettings();
+                }
                 plugin.setSweepOn(true);
                 this.display();
               }
