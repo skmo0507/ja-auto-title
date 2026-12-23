@@ -15,7 +15,8 @@ Obsidianで新しく作った「無題のファイル」を、AIが内容から�
 
 - Auto-title untitled notes (`無題のファイル`, `Untitled`, `Untitled 2`, …) after you stop typing
 - Titles are always in natural Japanese, even for English notes (proper nouns kept as-is)
-- Only reacts to edits made **on this device**, so synced devices never rename the same note twice
+- By default, only reacts to edits made **on this device**, so synced devices never rename the same note twice
+- **Optional, per device:** also name untitled notes and meaninglessly named attachments that came from other devices or were already in the vault. Turn it on for one device only; it checks periodically while Obsidian is open
 - Command: title the current note (works on any note, not only untitled ones)
 - Command: batch-title all untitled notes (with confirmation, cancellable, stops on auth or rate-limit errors)
 - Command: undo the last rename
@@ -27,7 +28,7 @@ Obsidianで新しく作った「無題のファイル」を、AIが内容から�
 
 ## Disclosures
 
-- **Network use:** The note's text (without front matter, comments, and embedded images; up to about 8,000 characters) is sent to the AI service you choose, only when a title is generated. If you turn on attachment naming (off by default), the content of the attachment (a downscaled JPEG copy of an image — never the original file with its metadata —, the PDF, the text of an Office file, or audio/video with Gemini), its original file name and the name of the note it was pasted into are sent as well. When an untitled note has little text, the name of its first embedded attachment is sent, and the attachment's content only if you pasted it on this device in this session or ran the title command on that note yourself:
+- **Network use:** The note's text (without front matter, comments, and embedded images; up to about 8,000 characters) is sent to the AI service you choose, only when a title is generated. If you turn on attachment naming (off by default), the content of the attachment (a downscaled JPEG copy of an image — never the original file with its metadata —, the PDF, the text of an Office file, or audio/video with Gemini), its original file name and the name of the note it was pasted into are sent as well. When an untitled note has little text, the name of its first embedded attachment is sent, and the attachment's content only if you pasted it on this device in this session or ran the title command on that note yourself. If you turn on the per-device option for files from other devices (off by default), the same kinds of content are sent for every untitled note and meaninglessly named attachment outside your excluded folders, without asking each time:
   - Google Gemini API (`generativelanguage.googleapis.com`), or
   - Anthropic Claude API (`api.anthropic.com`).
   No other network requests are made. No telemetry.
@@ -74,7 +75,8 @@ The Keychain is per device, so set the key once on each device you use. The top 
 - **添付ファイルにも名前を付ける（設定でオン）**：ノートに貼り付けた画像・PDF・Word/Excel/PowerPoint・テキストファイル・（Geminiのみ）音声や動画の中身をAIが読んで、ファイル名を付けます
   - 中身が読めないときは「画像_2026-12-03_120233.png」のように、**種類とファイルができた日時で重ならない名前**にします
   - 既定では「Pasted image 2026…」「IMG_1234」「スクリーンショット 2026-…」のような**数字や日時だけの名前のファイルだけ**が対象。「IMG_唐津城」のように言葉が入った名前は変えません
-  - **この端末でノートに貼り付け・ドロップしたファイルだけ**が対象。スマホの「添付」ボタンで追加したファイルは、名前を付けるかをお知らせで確認します。同期で届いたファイルには反応しません
+  - **この端末でノートに貼り付け・ドロップしたファイルだけ**が対象。スマホの「添付」ボタンで追加したファイルは、名前を付けるかをお知らせで確認します。同期で届いたファイルには反応しません（次の設定をオンにした場合を除く）
+  - **「ほかの端末のファイル・前からあるファイルにも名前を付ける」（端末ごとの設定、初期設定はオフ）**：オンにした端末が、保管庫の中の無題のノートと中身の分からない名前の添付ファイルをときどき見回って名前を付けます。Obsidianを開いている間だけ動きます。別々の名前が付くのを防ぐため、1台だけオンにしてください
   - スクリプト・テキスト・ZIPなどのファイルは自動では変えません（右クリックから個別に付けることはできます）
   - 名前を変えても、ノートの中のリンク（画像の埋め込み）が切れないように直します
   - コマンド「中身の分からない名前の添付ファイルをまとめて名前付けする」で、溜まった画像なども一括処理できます
@@ -115,7 +117,7 @@ The Keychain is per device, so set the key once on each device you use. The top 
 ### 通信とプライバシーについて
 
 - タイトルを作るときだけ、ノートの本文（プロパティ・コメント・画像埋め込みを除き、最大約8,000文字）を、選んだAI（Google Gemini API または Anthropic Claude API）に送ります。それ以外の通信や利用状況の収集は一切ありません。
-- 添付ファイルの名前付けをオンにした場合（初期設定はオフ）は、そのファイルの中身（画像は縮小したJPEGのコピーだけで、撮影場所などの情報を含む元の画像は送りません／PDF／Officeファイルの文字／Geminiの場合は音声・動画）と、元のファイル名・貼り付け先のノート名も送ります。文字の少ない無題のノートでは、最初に貼ってあるファイルの名前を送り、中身はこの端末で貼り付けたファイル（またはそのノートに「名前を付ける」コマンドを実行したとき）だけ送ります。
+- 添付ファイルの名前付けをオンにした場合（初期設定はオフ）は、そのファイルの中身（画像は縮小したJPEGのコピーだけで、撮影場所などの情報を含む元の画像は送りません／PDF／Officeファイルの文字／Geminiの場合は音声・動画）と、元のファイル名・貼り付け先のノート名も送ります。文字の少ない無題のノートでは、最初に貼ってあるファイルの名前を送り、中身はこの端末で貼り付けたファイル（またはそのノートに「名前を付ける」コマンドを実行したとき）だけ送ります。「ほかの端末のファイル・前からあるファイルにも名前を付ける」をオンにすると、対象外のフォルダ以外にある無題のノートと中身の分からない名前の添付ファイルすべてについて、1件ずつ確認せずに中身を送ります。
 - 各サービスのAPIキー（アカウント）が必要です。Geminiは無料枠あり、Claudeは有料です。
 - Geminiの無料枠では、送った内容がGoogleのサービス改善に使われる場合があります。機密性の高いメモは「対象外のフォルダ」に入れるか、有料枠を使ってください。
 

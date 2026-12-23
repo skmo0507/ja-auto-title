@@ -626,6 +626,70 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
   assert.strictEqual(requestLog.length, 3, '3件で止まる');
   assert(notices[notices.length - 1].includes('3件続けて'), notices[notices.length - 1]);
 
+  // 21) おかたづけ：ほかの端末から届いた・前からあるファイルにも名前を付ける（オンのときだけ）
+  for (const k of [...files.keys()]) files.delete(k);
+  editorState.file = null;
+  p.scheduleSweep = () => {};
+  p.settings.attachMode = 'meaningless';
+  p.pausedUntil = 0;
+  const store = {};
+  app.loadLocalStorage = (k) => (k in store ? store[k] : null);
+  app.saveLocalStorage = (k, v) => (v === null ? delete store[k] : (store[k] = v));
+  const s1 = add('att/IMG_7001.png');
+  const s2 = add('契約書_山田様.pdf');
+  const s3 = add('scripts/file (9).js');
+  const sNote = add('無題のファイル 21.md', { content: '![[IMG_7001.png]]' });
+  let k2 = 0;
+  nextResponse = () => geminiOK(`おかたづけの名前その${'一二三四五六七八九'[k2++]}`)();
+  requestLog = [];
+  assert.strictEqual(await p.sweep(), 0, 'オフなら何もしない');
+  assert.strictEqual(requestLog.length, 0);
+  p.setSweepOn(true);
+  assert(!JSON.stringify(p.settings).includes('sweep'), '同期される設定には入れない');
+  p.firstSeen.set(s1, Date.now());
+  p.firstSeen.set(sNote, Date.now());
+  assert.strictEqual(await p.sweep(), 0, '届いたばかりのファイルは待つ');
+  p.firstSeen.clear();
+  // 画像の名前が先に付き、ノートはその名前（文字）だけを手がかりにする
+  app.metadataCache.resolvedLinks = { '無題のファイル 21.md': { 'att/IMG_7001.png': 1 } };
+  assert.strictEqual(await p.sweep(), 2);
+  assert.strictEqual(s1.name, 'おかたづけの名前その一.png');
+  assert.strictEqual(sNote.name, 'おかたづけの名前その二.md');
+  assert(JSON.parse(requestLog[1].body).contents[0].parts.every((x) => !x.inlineData));
+  assert.strictEqual(s2.name, '契約書_山田様.pdf');
+  assert.strictEqual(s3.name, 'file (9).js');
+  app.metadataCache.resolvedLinks = {};
+  // 元に戻したファイルは、開き直したあと（optedOut が空）も付け直さない
+  await p.undoLast();
+  assert.strictEqual(sNote.name, '無題のファイル 21.md');
+  p.optedOut.clear();
+  requestLog = [];
+  assert.strictEqual(await p.sweep(), 0);
+  assert.strictEqual(requestLog.length, 0);
+  // 読めず日時名もオフ → 1回送ったら、送り直さない
+  p.settings.attachFallback = false;
+  add('att/IMG_7002.png');
+  nextResponse = geminiOK('UNREADABLE');
+  await p.sweep();
+  await p.sweep();
+  assert.strictEqual(requestLog.length, 1);
+  p.settings.attachFallback = true;
+  // 上限エラー → 1件で止まり、しばらく繰り返さない
+  add('att/IMG_7003.png');
+  add('att/IMG_7004.png');
+  requestLog = [];
+  nextResponse = () => ({ status: 429, json: { error: { message: 'quota' } } });
+  await p.sweep();
+  p.pausedUntil = 0;
+  await p.sweep();
+  assert.strictEqual(requestLog.length, 1);
+  // 対象外のフォルダ
+  p.sweepPausedUntil = 0;
+  p.settings.excludedFolders = 'att';
+  assert.strictEqual(p.sweepTargets(true).length, 0);
+  p.settings.excludedFolders = '';
+  p.setSweepOn(false);
+
   // キーが通知・設定ファイルに出ていない
   const allText = JSON.stringify(notices) + JSON.stringify(p._data);
   for (const k of ['AIzaTEST', 'sk-ant-TEST']) assert(!allText.includes(k), 'キー漏れ: ' + k);

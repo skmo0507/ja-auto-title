@@ -17,7 +17,7 @@ Focus on problems that would hurt users. Report P0/P1 issues with the concrete s
 - API keys must stay in Obsidian SecretStorage and request headers only: never in URLs, logs, notices or `data.json`.
 
 ### Never rename the wrong file
-- Automatic renames happen only for files created by a paste / drop (or attach on mobile) on this device, never for files arriving by sync.
+- Automatic renames happen only for files created by a paste / drop (or attach on mobile) on this device, never for files arriving by sync. Exception: the per-device opt-in sweep (localStorage, off by default, confirmed in a dialog), which also names untitled notes and meaninglessly named attachments from other devices; it must honor excluded folders, `auto-title: false`, the settle time, and undone files (persisted).
 - Names containing words (e.g. `IMG_唐津城`) are meaningful and must not be renamed or replaced by a date name. In name patterns, `*` matches only digits, spaces and symbols.
 - The `<kind>_<date>_<time>` fallback name is allowed only for image / PDF / Office / audio / video files whose current name is meaningless.
 - Account, billing, region, key or model errors (including HTTP 400s that are not about the file content) must stop processing, not trigger fallback names.

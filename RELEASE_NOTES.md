@@ -1,4 +1,3 @@
-- Untitled notes with only an image (or PDF / Office file) and little text are now titled from that attachment, when attachment naming is on. If the attachment already has a meaningful name, only the name is sent.
-- Random names with a duplicate number such as `99dfcf…c0de 1.jpg` are now treated as meaningless names.
+- New per-device option (off by default): also name untitled notes and meaninglessly named attachments that came from other devices or were already in the vault. Turn it on for one device only.
 
-画像だけを貼った無題のノートにも、画像の中身からタイトルを付けるようにしました（添付ファイルの名前付けがオンのとき）。「英数字＋番号」の名前も対象にしました。
+ほかの端末から届いたファイルや、前からあるファイルにも自動で名前を付ける設定を追加しました（端末ごと、初期設定はオフ）。1台だけオンにしてください。
