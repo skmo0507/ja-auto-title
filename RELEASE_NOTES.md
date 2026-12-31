@@ -1,3 +1,5 @@
-- Clearer Japanese wording in settings, commands and notices for attachment naming, with concrete examples. No change in behavior.
+- Attachment naming is now on by default **for new installs**. Existing users keep their current setting; nothing new is sent after updating.
+- The top of the settings tab now states what is sent to the AI.
+- Clearer Japanese wording with concrete examples in settings, commands and notices.
 
-設定画面・コマンド・お知らせの「中身の分からない名前」という言い方をやめ、「IMG_1234 のような番号だけの名前」と具体例で書き直しました。動きは変わりません。
+新しく入れた人は、添付ファイルの名前付けが最初からオンになります。前から使っている人の設定は変わりません。設定画面のいちばん上に、AIに送る内容を表示しました。「中身の分からない名前」という言い方をやめ、具体例で書き直しました。

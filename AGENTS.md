@@ -11,7 +11,7 @@ Japanese Auto Title is an Obsidian community plugin (plain CommonJS `main.js`, n
 Focus on problems that would hurt users. Report P0/P1 issues with the concrete scenario that triggers them.
 
 ### Privacy and data sent to AI
-- Nothing may be sent to an AI service unless the user turned the feature on (`autoTitle` for notes, `attachMode` for attachments, which defaults to `off`) or ran a command explicitly.
+- Nothing may be sent to an AI service unless the user turned the feature on (`autoTitle` for notes, `attachMode` for attachments, which is on (`meaningless`) for new installs and must stay `off` for existing users who never chose it; the settings tab must state what is sent before the key field) or ran a command explicitly.
 - Images must only be sent as a downscaled JPEG copy, never the original file (EXIF / GPS).
 - What is sent must match the README "Disclosures" section and the settings text (note text, attachment content, original file name, note name).
 - API keys must stay in Obsidian SecretStorage and request headers only: never in URLs, logs, notices or `data.json`.

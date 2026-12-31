@@ -46,13 +46,14 @@ const DEFAULT_SETTINGS = {
   excludedFolders: '',
   extraInstruction: '',
   // 添付ファイル（画像・PDF など）
-  attachMode: 'off', // 'off' | 'meaningless' | 'all'
+  attachMode: 'off', // 'off' | 'meaningless' | 'all'（新しく入れた人は NEW_INSTALL_ATTACH_MODE）
   attachPatterns: null, // null = 既定のパターン（DEFAULT_ATTACH_PATTERNS）
   attachRandomNames: true,
   attachFallback: true,
   attachMaxMB: 15,
 };
 
+const NEW_INSTALL_ATTACH_MODE = 'meaningless';
 const MAX_INPUT_CHARS = 8000;
 const MAX_TITLE_BYTES = 180; // ファイル名上限 255 バイトに対し、連番や .md の余裕を残す
 const MAX_LENGTH_LIMIT = 60;
@@ -1192,7 +1193,11 @@ class JaAutoTitlePlugin extends Plugin {
   }
 
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const saved = await this.loadData();
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+    // 新しく入れた人は、添付ファイルの名前付けも最初からオン。
+    // すでに使っている人は、選んでいないのに画像などが送られ始めないよう、今までの設定（なければオフ）のままにする
+    if (!saved) this.settings.attachMode = NEW_INSTALL_ATTACH_MODE;
     if (typeof this.settings.attachPatterns !== 'string') this.settings.attachPatterns = DEFAULT_ATTACH_PATTERNS;
     if (!['off', 'meaningless', 'all'].includes(this.settings.attachMode)) this.settings.attachMode = 'off';
   }
@@ -2136,6 +2141,7 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
         t.setValue(s.autoTitle).onChange(async (v) => {
           s.autoTitle = v;
           await plugin.saveSettings();
+          this.renderDeviceStatus();
         })
       );
 
@@ -2316,6 +2322,17 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
         : 'このままでは、この端末ではタイトルが付きません。下の「APIキー」で設定してください。',
     });
     el.createDiv({ cls: 'ja-auto-title-device-status-note', text: DEVICE_NOTE });
+    // 何が AI に送られるかを、キーを入れる前に見える場所に出す
+    const sent = [];
+    if (plugin.settings.autoTitle) sent.push('無題のノートの本文');
+    if (plugin.settings.attachMode === 'meaningless') sent.push('ノートに貼り付けた、番号だけの名前の画像・PDFなどの中身');
+    if (plugin.settings.attachMode === 'all') sent.push('ノートに貼り付けた画像・PDFなどの中身');
+    if (sent.length) {
+      el.createDiv({
+        cls: 'ja-auto-title-attach-warning',
+        text: `名前を付けるために、${sent.join('と、')}を ${providerLabel} に自動で送ります。送りたくないものは、下の設定でオフにするか「対象外のフォルダ」に入れてください。`,
+      });
+    }
 
     if (!ok && plugin.hasLocalStorage()) {
       new Setting(el)

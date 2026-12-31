@@ -250,6 +250,18 @@ assert(!I.textMentionsFile('ほかの文章', { path: 'att/Pasted image 1.png', 
     },
   };
 
+  // 新しく入れた人（保存された設定がない）は、添付ファイルの名前付けがオン。使っている人は今までのまま
+  const attachModeFor = async (saved) => {
+    const q = new Plugin(app);
+    q._data = saved;
+    await q.loadSettings();
+    return q.settings.attachMode;
+  };
+  assert.strictEqual(await attachModeFor(null), 'meaningless');
+  assert.strictEqual(await attachModeFor({ geminiKeyName: 'gem' }), 'off', '選んでいない人は勝手にオンにしない');
+  assert.strictEqual(await attachModeFor({ attachMode: 'off' }), 'off');
+  assert.strictEqual(await attachModeFor({ attachMode: 'all' }), 'all');
+
   const p = new Plugin(app);
   p._data = { geminiKeyName: 'gem', attachMode: 'meaningless' };
   await p.onload();
