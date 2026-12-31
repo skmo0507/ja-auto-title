@@ -1,3 +1,3 @@
-- New per-device option (off by default): also name untitled notes and meaninglessly named attachments that came from other devices or were already in the vault. Turn it on for one device only.
+- Clearer Japanese wording in settings, commands and notices for attachment naming, with concrete examples. No change in behavior.
 
-ほかの端末から届いたファイルや、前からあるファイルにも自動で名前を付ける設定を追加しました（端末ごと、初期設定はオフ）。1台だけオンにしてください。
+設定画面・コマンド・お知らせの「中身の分からない名前」という言い方をやめ、「IMG_1234 のような番号だけの名前」と具体例で書き直しました。動きは変わりません。
