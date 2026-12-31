@@ -884,7 +884,7 @@ class JaAutoTitlePlugin extends Plugin {
 
     this.addCommand({
       id: 'title-all-attachments',
-      name: '「IMG_1234」のような番号だけの名前の画像・PDFなどに、まとめて名前を付ける',
+      name: '「IMG_1234」「image」のような自動で付いた名前の画像・PDFなどに、まとめて名前を付ける',
       callback: () => this.confirmBatch('attachments'),
     });
 
@@ -1876,13 +1876,13 @@ class JaAutoTitlePlugin extends Plugin {
     const m = mode === 'attachments' ? 'attachments' : 'notes';
     const targets = this.batchTargets(m);
     if (targets.length === 0) {
-      new Notice(m === 'attachments' ? '「IMG_1234」のような番号だけの名前の画像・PDFなどは見つかりませんでした' : '無題のノートは見つかりませんでした');
+      new Notice(m === 'attachments' ? '「IMG_1234」「image」のような自動で付いた名前の画像・PDFなどは見つかりませんでした' : '無題のノートは見つかりませんでした');
       return;
     }
     const provider = PROVIDERS[this.currentProvider()].label;
     const what =
       m === 'attachments'
-        ? `「IMG_1234」のような番号だけの名前の画像・PDFなど ${targets.length}件 の中身を ${provider} に送り、名前を付けます。` +
+        ? `「IMG_1234」「image」のような自動で付いた名前の画像・PDFなど ${targets.length}件 の中身を ${provider} に送り、名前を付けます。` +
           (this.settings.attachFallback ? '読めないものは「種類_日付_時刻」の名前にします。' : '')
         : `無題のノート ${targets.length}件 の本文を ${provider} に送り、名前を付けます。` +
           (this.settings.attachMode !== 'off' ? '文字が少ないノートは、貼ってあるファイルの名前を使います。' : '');
@@ -2199,11 +2199,11 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('添付ファイルに自動で名前を付ける')
-      .setDesc('例：「IMG_1234.jpg」→「唐津城と桜の遠景.jpg」。「スクリーンショット 2026-…」「image」「名称未設定」のような、中身がわからない名前も「番号だけの名前」に含みます。この端末でノートに貼り付けた・ドロップしたファイルが対象です。スマホの「添付」ボタンで追加したファイルは、名前を付けるかをお知らせで確認します。同期で届いたファイルにも付けるには、下の設定をオンにします。')
+      .setDesc('例：「IMG_1234.jpg」→「唐津城と桜の遠景.jpg」。「スクリーンショット 2026-…」「名称未設定」なども「自動で付いた名前」に含みます。この端末でノートに貼り付けた・ドロップしたファイルが対象です。スマホの「添付」ボタンで追加したファイルは、名前を付けるかをお知らせで確認します。同期で届いたファイルにも付けるには、下の設定をオンにします。')
       .addDropdown((d) => {
         d.addOption('off', '付けない（元の名前のまま）')
-          .addOption('meaningless', '「IMG_1234」のような番号だけの名前なら付ける（おすすめ）')
-          .addOption('all', 'どんな名前でも付け直す（「唐津城.jpg」なども）')
+          .addOption('meaningless', '「IMG_1234」「image」のような自動で付いた名前なら付ける（おすすめ）')
+          .addOption('all', '貼り付けたファイルなら、どんな名前でも付け直す（「唐津城.jpg」なども）')
           .setValue(s.attachMode)
           .onChange(async (v) => {
             s.attachMode = v;
@@ -2217,7 +2217,7 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
       new Setting(containerEl)
         .setName(`ほかの端末のファイル・前からあるファイルにも名前を付ける：${on ? 'オン' : 'オフ'}`)
         .setDesc(
-          'オンにすると、この端末が約10分ごとに保管庫の中を調べて、無題のノートと、「IMG_1234」のような番号だけの名前の画像・PDFなどに名前を付けます。' +
+          'オンにすると、この端末が約10分ごとに保管庫の中を調べて、無題のノートと、「IMG_1234」「image」のような自動で付いた名前の画像・PDFなどに名前を付けます。' +
             'この設定は端末ごとです。2台以上でオンにすると、同じファイルに別々の名前が付くことがあるので、1台だけオンにしてください。'
         )
         .addButton((b) =>
@@ -2238,9 +2238,9 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
               : 'ノートは対象外（「自動でタイトルを付ける」がオフのため）';
             new ConfirmModal(
               this.app,
-              `今、名前のないファイルは次のとおりです：${notesPart}、「IMG_1234」のような番号だけの名前の画像・PDFなど ${found.attachments.length}件。\n` +
+              `今、名前のないファイルは次のとおりです：${notesPart}、「IMG_1234」「image」のような自動で付いた名前の画像・PDFなど ${found.attachments.length}件。\n` +
                 `これらと、これから届くファイルの中身（ノートの本文・画像・PDFなど）を ${PROVIDERS[plugin.currentProvider()].label} に送り、名前を付けます。\n` +
-                (turnOnAttach ? '「添付ファイルに自動で名前を付ける」も「番号だけの名前なら付ける」に変わります。\n' : '') +
+                (turnOnAttach ? '「添付ファイルに自動で名前を付ける」も「『IMG_1234』『image』のような自動で付いた名前なら付ける」に変わります。\n' : '') +
                 '見られたくない書類や写真があるフォルダは、先に「対象外のフォルダ」に入れてください。\n' +
                 'オンにするのは1台だけにしてください。Obsidianを開いている間だけ動きます。',
               async () => {
@@ -2257,8 +2257,8 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
     }
 
     new Setting(containerEl)
-      .setName('「番号だけの名前」とみなす名前の一覧')
-      .setDesc('ふつうは変えなくて大丈夫です。ここにある形の名前のファイルに、AIが名前を付けます。1行に1つ書き、* は数字・空白・記号の部分を表します（例：「IMG*」は IMG_1234 に当てはまり、IMG_唐津城 には当てはまりません）。')
+      .setName('「自動で付いた名前」とみなす名前の一覧')
+      .setDesc('ふつうは変えなくて大丈夫です。自動の名前付けと、まとめて名前を付けるコマンドが、この一覧を使って対象のファイルを選びます。1行に1つ書きます。* は数字・空白・記号の部分を表し、何もなくても当てはまります（例：「IMG*」は IMG_1234 に当てはまり、IMG_唐津城 には当てはまりません）。大文字・小文字は区別しません。')
       .addTextArea((t) => {
         t.inputEl.rows = 8;
         t.setValue(s.attachPatterns).onChange(async (v) => {
@@ -2289,7 +2289,7 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('読めないときは種類と日時で名前を付ける')
-      .setDesc('例：画像_2026-12-03_120233.png、PDF_2026-12-03_120233.pdf（ファイルができた日時）。同じ名前があれば「 2」を付けて重ならないようにします。「唐津城」のように言葉が入った名前は変えません。')
+      .setDesc('例：画像_2026-12-03_120233.png、PDF_2026-12-03_120233.pdf（ファイルができた日時）。同じ名前があれば「 2」を付けて重ならないようにします。中身が読めなかったとき、「唐津城」のように人が付けた名前は、元の名前のまま残します。')
       .addToggle((t) =>
         t.setValue(s.attachFallback).onChange(async (v) => {
           s.attachFallback = v;
@@ -2325,7 +2325,7 @@ class JaAutoTitleSettingTab extends PluginSettingTab {
     // 何が AI に送られるかを、キーを入れる前に見える場所に出す
     const sent = [];
     if (plugin.settings.autoTitle) sent.push('無題のノートの本文');
-    if (plugin.settings.attachMode === 'meaningless') sent.push('ノートに貼り付けた、番号だけの名前の画像・PDFなどの中身');
+    if (plugin.settings.attachMode === 'meaningless') sent.push('ノートに貼り付けた、「IMG_1234」「image」のような自動で付いた名前の画像・PDFなどの中身');
     if (plugin.settings.attachMode === 'all') sent.push('ノートに貼り付けた画像・PDFなどの中身');
     if (sent.length) {
       el.createDiv({
